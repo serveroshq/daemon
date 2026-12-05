@@ -108,6 +108,10 @@ pub enum DeployOp {
     Rollback {
         service: String,
     },
+    /// Starting or stopping copies of an app's live release.
+    Scale {
+        service: String,
+    },
     Release {
         service: String,
         path: PathBuf,
@@ -181,6 +185,7 @@ impl Operation {
                 DeployOp::ObtainCertificate { .. } => "deploy.tls",
                 DeployOp::WriteEnvFile { .. } => "deploy.env",
                 DeployOp::Rollback { .. } => "deploy.rollback",
+                DeployOp::Scale { .. } => "deploy.scale",
                 DeployOp::Release { .. } => "deploy.release",
             },
             Operation::Data(d) => match d {
@@ -247,7 +252,8 @@ impl Operation {
                 | DeployOp::Build { service, .. }
                 | DeployOp::SwapContainers { service }
                 | DeployOp::WriteProxyConfig { service }
-                | DeployOp::Rollback { service } => service.clone(),
+                | DeployOp::Rollback { service }
+                | DeployOp::Scale { service } => service.clone(),
                 DeployOp::WriteEnvFile { service, path } | DeployOp::Release { service, path } => {
                     format!("{service} {}", path.display())
                 }
