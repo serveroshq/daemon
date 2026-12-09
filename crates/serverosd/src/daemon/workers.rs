@@ -132,7 +132,7 @@ async fn telemetry(app: Arc<App>) {
                 }
                 let samples = daemon_telemetry::aggregate::downsample(&std::mem::take(&mut pending), 60);
                 if app.status.read().unwrap().connected {
-                    app.send(Outbound::Telemetry(TelemetryBatch { samples, backfill: false, gap_before: false, traffic: Vec::new(), traffic_sites: None })).await;
+                    app.send(Outbound::Telemetry(TelemetryBatch { samples, backfill: false, gap_before: false, traffic: Vec::new(), traffic_sites: None, other: None })).await;
                 }
                 let _ = app.state.prune_samples(daemon_state::State::now() - retention.as_secs() as i64);
             }
@@ -304,15 +304,17 @@ async fn updates(app: Arc<App>) {
             note: None,
         });
 
-        match install(
+        // A download on a slow line takes minutes (it has ten of its own):
+        // the heartbeat goes on, or the daemon would restart mid-download
+        // and never finish updating.
+        let installing = install(
             &app.paths.binary,
             &app.paths.state_dir,
             app.build.version,
             &candidate,
             |host| updates.permits_host(&panel_host, host),
-        )
-        .await
-        {
+        );
+        match app.supervisor.during("updates", installing).await {
             Ok(installed) => {
                 *app.pending_update.lock().unwrap() = None;
                 let _ = app.audit.record(daemon_audit::Entry {

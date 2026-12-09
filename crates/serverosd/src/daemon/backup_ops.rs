@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use daemon_audit::Actor;
 use daemon_backup::remote::{self, S3Target};
-use daemon_backup::{Manifest, Strategy};
+use daemon_backup::{Manifest, Snapshotter, Strategy};
 use daemon_capability::{MachineOp, Operation, Request};
 use daemon_jobs::{run_child, Failure, JobContext};
 use daemon_protocol::BackupDestination;
 use daemon_services::ManagedService;
+use daemon_state::State;
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tracing::{info, warn};
@@ -51,6 +52,81 @@ pub fn secrets(destination: &BackupDestination) -> Vec<String> {
     }
 }
 
+/// How many of a service's backups a job keeps. A number the panel sends
+/// is remembered for the service, so a job that sends none (a local
+/// backup, and older panels' jobs) prunes to the number the panel last
+/// asked for, never below what it lists. Where no number was ever sent,
+/// `None`: the default. One that can't be read keeps the most a panel can
+/// ask for, so it never prunes what the panel lists.
+///
+/// It's remembered for `machine`, the id the panel gave the machine when it
+/// was enrolled. Enrolled with another panel, the machine has a new id, so a
+/// panel that sends no number gets the default, not what the last one sent.
+pub fn keep_for(state: &State, machine: &str, service: &str, sent: Option<usize>) -> Option<usize> {
+    let key = format!("backup.{service}.keep.{machine}");
+    match sent {
+        Some(keep) => {
+            let keep = keep.clamp(daemon_backup::MIN_KEEP, daemon_backup::MAX_KEEP);
+            if let Err(e) = state.kv_set(&key, &keep.to_string()) {
+                warn!(service, error = %e, "could not remember how many backups to keep");
+            }
+            Some(keep)
+        }
+        None => match state.kv_get(&key) {
+            Ok(None) => None,
+            Ok(Some(value)) => match value.parse() {
+                Ok(keep) => Some(keep),
+                Err(_) => {
+                    warn!(
+                        service,
+                        value, "the number of backups to keep is unreadable; keeping the most"
+                    );
+                    Some(daemon_backup::MAX_KEEP)
+                }
+            },
+            Err(e) => {
+                warn!(service, error = %e, "could not read how many backups to keep; keeping the most");
+                Some(daemon_backup::MAX_KEEP)
+            }
+        },
+    }
+}
+
+/// Authorizes a job that prunes a service's backups, and only once it's
+/// allowed takes in the number it sent: a refused job changes nothing.
+pub fn keep_once_allowed<G>(
+    state: &State,
+    machine: &str,
+    service: &str,
+    sent: Option<usize>,
+    authorize: impl FnOnce() -> Result<G, Failure>,
+) -> Result<(G, Option<usize>), Failure> {
+    let grant = authorize()?;
+    Ok((grant, keep_for(state, machine, service, sent)))
+}
+
+/// A local snapshot, from a job that sends no number, pruned to `keep`:
+/// the one the panel last sent for the service, from [`keep_for`].
+pub async fn take_local(
+    snapshotter: &Snapshotter,
+    keep: Option<usize>,
+    service: &ManagedService,
+    strategy: &Strategy,
+    reason: &str,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    progress: &daemon_jobs::Progress,
+) -> Result<Manifest, Failure> {
+    let estimate = snapshotter
+        .list(&service.name)
+        .last()
+        .map(|m| m.total_bytes)
+        .unwrap_or(256 * 1024 * 1024);
+    snapshotter
+        .keeping(keep)
+        .take(service, strategy, reason, estimate, cancel, progress)
+        .await
+}
+
 pub async fn backup_to(
     app: &App,
     ctx: &JobContext,
@@ -58,7 +134,19 @@ pub async fn backup_to(
     reason: &str,
     prefix: &str,
     destination: &BackupDestination,
+    keep: Option<usize>,
 ) -> Result<Value, Failure> {
+    // Before anything is copied: where it would go has to be a plain path.
+    check_object_path(&object_base(prefix, &service.name, "snapshot"))?;
+    if let BackupDestination::Sftp {
+        host,
+        user,
+        host_key,
+        ..
+    } = destination
+    {
+        check_sftp_target(host, user, host_key.as_deref())?;
+    }
     let strategy = strategy_for(service).await?;
     ctx.progress
         .line(format!(
@@ -75,9 +163,13 @@ pub async fn backup_to(
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
     let mut cancel = ctx.cancel.clone();
-    let mut manifest = app
+    // Until the upload works, this snapshot doesn't count toward the backups
+    // kept. The service's lock is held only while it's taken: no other job
+    // prunes or restores it while it's being sent, and a deploy doesn't wait.
+    let (mut manifest, uploading) = app
         .snapshotter
-        .take(
+        .keeping(keep)
+        .take_for_upload(
             service,
             &strategy,
             reason,
@@ -97,11 +189,28 @@ pub async fn backup_to(
         BackupDestination::Sftp { host, .. } => format!("sftp://{host}/{base}"),
     };
     manifest.uploaded_to = Some(location.clone());
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
-    )
-    .map_err(|e| Failure::new("record", e.to_string()))?;
+    let sent = send(ctx, &dir, &manifest, &base, destination).await;
+    let finished = uploading
+        .finish(sent.is_ok(), &mut cancel, &ctx.progress)
+        .await;
+    sent?;
+    finished?;
+
+    Ok(summary(&manifest, &location))
+}
+
+/// Uploads a snapshot's files, then its manifest.
+async fn send(
+    ctx: &JobContext,
+    dir: &Path,
+    manifest: &Manifest,
+    base: &str,
+    destination: &BackupDestination,
+) -> Result<(), Failure> {
+    // Outside the service's lock: a restore listing its snapshots now must
+    // still find this one.
+    daemon_backup::write_manifest(dir, manifest)
+        .map_err(|e| Failure::new("record", e.to_string()))?;
 
     ctx.progress.phase("upload", Some(96)).await;
     let mut names: Vec<String> = manifest.files.iter().map(|f| f.name.clone()).collect();
@@ -142,9 +251,9 @@ pub async fn backup_to(
         } => {
             sftp_upload(
                 ctx,
-                &dir,
+                dir,
                 &names,
-                &base,
+                base,
                 host,
                 *port,
                 user,
@@ -154,8 +263,7 @@ pub async fn backup_to(
             .await?;
         }
     }
-
-    Ok(summary(&manifest, &location))
+    Ok(())
 }
 
 fn summary(manifest: &Manifest, location: &str) -> Value {
@@ -185,6 +293,107 @@ fn object_base(prefix: &str, service: &str, snapshot: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// A backup's place in its destination has to be a plain path: parts with
+/// no control character (a line break would be a line of its own in an
+/// sftp batch file), none of them `.` or `..`. The panel makes the prefix
+/// from names people type, so it is checked here whatever the panel did.
+fn check_object_path(base: &str) -> Result<(), Failure> {
+    let plain = !base.is_empty()
+        && base.len() <= 1024
+        && base.split('/').all(|part| part != "." && part != "..")
+        && !base.chars().any(char::is_control);
+    if plain {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "upload",
+            "the backup's folder name has a line break or another character that can't be in a path",
+        )
+        .with_next_step("Rename the machine (letters, digits, spaces, dashes) and run the backup again."))
+    }
+}
+
+/// Who and where sftp is told to connect: they become one argument of the
+/// sftp command and a line of its known_hosts file, so neither can start
+/// with a dash or hold anything but the characters names are made of.
+fn check_sftp_target(host: &str, user: &str, host_key: Option<&str>) -> Result<(), Failure> {
+    let named = |s: &str, extra: &str| {
+        (1..=255).contains(&s.len())
+            && s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    let key_ok = host_key.is_none_or(|key| {
+        let key = key.trim();
+        !key.is_empty() && key.len() <= 8192 && !key.chars().any(char::is_control)
+    });
+    // A host is a name or an address (IPv6 has colons); a user is an
+    // account name.
+    if named(host, ".-_:") && named(user, ".-_") && user.len() <= 64 && key_ok {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "upload",
+            "the backup destination's host, user or host key isn't one SFTP can be given",
+        )
+        .with_next_step("Check the destination's settings and run the backup again."))
+    }
+}
+
+/// A path as one word of an sftp batch line: in double quotes, with the
+/// quote and the backslash escaped. Nothing else means anything to sftp
+/// inside quotes for a path on the far side, which it never matches names
+/// against. Control characters are refused before this is reached.
+fn sftp_quote(path: &str) -> String {
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for c in path.chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The batch file sftp is run with: a folder made for each part of `base`
+/// (carrying on when it's there already), then each file put in it. Every
+/// path is quoted, and the remote ones start `./` so none reads as an
+/// option. Nothing but these two commands is ever in the file.
+fn sftp_batch(dir: &Path, names: &[String], base: &str) -> Result<String, Failure> {
+    check_object_path(base)?;
+    let mut script = String::new();
+    let mut path = String::from(".");
+    for part in base.split('/').filter(|part| !part.is_empty()) {
+        path = format!("{path}/{part}");
+        script.push_str(&format!("-mkdir {}\n", sftp_quote(&path)));
+    }
+    for name in names {
+        check_object_path(name)?;
+        let local = dir.join(name);
+        let local = local.to_string_lossy();
+        // sftp matches the local path against names (`*`, `?`, `[`), so
+        // the daemon's own folder can't have those in it.
+        if local
+            .chars()
+            .any(|c| c.is_control() || "\"\\*?[".contains(c))
+            || !local.starts_with('/')
+        {
+            return Err(Failure::new(
+                "upload",
+                "the backup's own folder has a character that can't be in a path",
+            ));
+        }
+        script.push_str(&format!(
+            "put {} {}\n",
+            sftp_quote(&local),
+            sftp_quote(&format!("./{base}/{name}"))
+        ));
+    }
+    Ok(script)
 }
 
 /// How to copy a service's data, or why there's nothing to copy. Containers
@@ -284,6 +493,8 @@ async fn sftp_upload(
     private_key: &str,
     host_key: Option<&str>,
 ) -> Result<(), Failure> {
+    check_sftp_target(host, user, host_key)?;
+    let script = sftp_batch(dir, names, base)?;
     let scratch = dir.join(".sftp");
     std::fs::create_dir_all(&scratch).map_err(|e| Failure::new("upload", e.to_string()))?;
     let result = async {
@@ -304,18 +515,6 @@ async fn sftp_upload(
                 .unwrap_or_default(),
         )?;
 
-        let mut script = String::new();
-        let mut path = String::new();
-        for part in base.split('/') {
-            path = if path.is_empty() { part.into() } else { format!("{path}/{part}") };
-            script.push_str(&format!("-mkdir {path}\n"));
-        }
-        for name in names {
-            script.push_str(&format!(
-                "put {} {base}/{name}\n",
-                dir.join(name).to_string_lossy()
-            ));
-        }
         write_private(&batch, &script)?;
 
         let port = port.to_string();
@@ -346,6 +545,7 @@ async fn sftp_upload(
             &options[0],
             "-o",
             &options[1],
+            "--",
             &target,
         ];
 
@@ -1161,11 +1361,7 @@ mod tests {
     }
 
     fn snapshotter(dir: &Path) -> daemon_backup::Snapshotter {
-        daemon_backup::Snapshotter {
-            backups_dir: dir.to_path_buf(),
-            disk_high_water_percent: 100,
-            retention: 7,
-        }
+        daemon_backup::Snapshotter::new(dir.to_path_buf(), 100, 7)
     }
 
     fn progress() -> daemon_jobs::Progress {
@@ -1563,6 +1759,115 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_name_can_never_add_a_line_or_a_word_to_the_sftp_batch() {
+        let dir = Path::new("/var/lib/serveros/backups/shop-db/1700-daily");
+        let names = ["data.tar.gz".to_string(), "manifest.json".to_string()];
+
+        // A line break (or any control character) anywhere is refused.
+        for prefix in [
+            "acme/web-1\n!id>marker\n-mkdir x",
+            "acme/web\r1",
+            "acme/web\t1",
+            "acme/web\u{0}1",
+            "acme/web\u{7f}1",
+            "acme/web\u{85}1",
+            "acme/../../etc",
+            "acme/./x",
+        ] {
+            let base = object_base(prefix, "shop-db", "1700-daily");
+            assert!(check_object_path(&base).is_err(), "{prefix:?}");
+            assert!(sftp_batch(dir, &names, &base).is_err(), "{prefix:?}");
+        }
+        assert!(sftp_batch(dir, &["a\nb".to_string()], "acme/web").is_err());
+        assert!(sftp_batch(dir, &["../b".to_string()], "acme/web").is_err());
+        assert!(sftp_batch(Path::new("/var/lib/b*"), &names, "acme/web").is_err());
+
+        // Everything else is one quoted word, whatever is in it.
+        let base = object_base("acme/My \"big\" #1 [prod]* box\\?", "shop-db", "1700-daily");
+        let batch = sftp_batch(dir, &names, &base).unwrap();
+        let lines: Vec<&str> = batch.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0], "-mkdir \"./acme\"");
+        assert_eq!(lines[1], r#"-mkdir "./acme/My \"big\" #1 [prod]* box\\?""#);
+        assert_eq!(
+            lines[4],
+            r#"put "/var/lib/serveros/backups/shop-db/1700-daily/data.tar.gz" "./acme/My \"big\" #1 [prod]* box\\?/shop-db/1700-daily/data.tar.gz""#
+        );
+        assert!(lines
+            .iter()
+            .all(|l| l.starts_with("-mkdir \"./") || l.starts_with("put \"/")));
+        // A name that starts with a dash is a path, not an option.
+        assert!(sftp_batch(dir, &names, "-R/x")
+            .unwrap()
+            .starts_with("-mkdir \"./-R\"\n"));
+    }
+
+    #[test]
+    fn sftp_is_never_given_a_host_or_user_that_reads_as_an_option() {
+        assert!(check_sftp_target("vault.example.com", "serveros-backups", None).is_ok());
+        assert!(check_sftp_target("203.0.113.9", "backup_1", Some("ssh-ed25519 AAAA")).is_ok());
+        assert!(check_sftp_target("2001:db8::1", "root", None).is_ok());
+        for (host, user) in [
+            ("-oProxyCommand=id", "u"),
+            ("h", "-oProxyCommand=id"),
+            ("h h", "u"),
+            ("h", "u@x"),
+            ("h\nx", "u"),
+            ("", "u"),
+            ("h", ""),
+            ("h/x", "u"),
+        ] {
+            assert!(
+                check_sftp_target(host, user, None).is_err(),
+                "{host:?} {user:?}"
+            );
+        }
+        assert!(check_sftp_target("h", "u", Some("ssh-ed25519 AAAA\n* ssh-ed25519 BBBB")).is_err());
+    }
+
+    /// The batch as the real OpenSSH sftp reads it, against a local
+    /// sftp-server: every file lands under the name it was given, and no
+    /// line of a name is run. Skipped where sftp isn't installed.
+    #[test]
+    fn real_sftp_puts_files_under_awkward_names_and_runs_nothing() {
+        let server = Path::new("/usr/lib/openssh/sftp-server");
+        let client = Path::new("/usr/bin/sftp");
+        if !server.exists() || !client.exists() {
+            eprintln!("skipped: no sftp client and server here");
+            return;
+        }
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().canonicalize().unwrap();
+        std::fs::write(local_dir.join("data.tar.gz"), b"backup").unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let names = ["data.tar.gz".to_string()];
+
+        let prefix = "acme/My \"big\" #1 [prod]* box\\? !id>marker 'x' $(id) -R";
+        let base = object_base(prefix, "shop-db", "1700-daily");
+        let batch = local_dir.join("batch");
+        std::fs::write(&batch, sftp_batch(&local_dir, &names, &base).unwrap()).unwrap();
+        let out = std::process::Command::new(client)
+            .arg("-b")
+            .arg(&batch)
+            .arg("-D")
+            .arg(server)
+            .current_dir(remote.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(remote.path().join(&base).join("data.tar.gz")).unwrap(),
+            b"backup"
+        );
+        assert!(!remote.path().join("marker").exists());
+        assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn skips_mount_sources_that_are_gone() {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("jobs/old/volumes");
@@ -1582,5 +1887,183 @@ mod tests {
                 PathBuf::from("/var/lib/docker/volumes/mc_data/_data")
             ]
         );
+    }
+
+    #[test]
+    fn the_number_a_panel_sent_is_remembered_per_service_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let state = State::open(&path).unwrap();
+            // Never sent: the default.
+            assert_eq!(keep_for(&state, "m1", "db", None), None);
+            assert_eq!(keep_for(&state, "m1", "db", Some(30)), Some(30));
+        }
+
+        let state = State::open(&path).unwrap();
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(30));
+        assert_eq!(keep_for(&state, "m1", "web", None), None);
+        // The last one sent, between 2 and 90, as kept.
+        assert_eq!(keep_for(&state, "m1", "db", Some(3)), Some(3));
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(3));
+        assert_eq!(keep_for(&state, "m1", "db", Some(500)), Some(90));
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(90));
+    }
+
+    #[test]
+    fn a_machine_enrolled_with_another_panel_forgets_the_number() {
+        let state = State::in_memory().unwrap();
+        assert_eq!(keep_for(&state, "m1", "db", Some(30)), Some(30));
+
+        // Disconnected and enrolled again: a new machine id. A panel that
+        // sends no number gets the default.
+        assert_eq!(keep_for(&state, "m2", "db", None), None);
+        assert_eq!(keep_for(&state, "m2", "db", Some(5)), Some(5));
+        assert_eq!(keep_for(&state, "m2", "db", None), Some(5));
+    }
+
+    #[test]
+    fn a_refused_job_never_changes_the_number_kept() {
+        let state = State::in_memory().unwrap();
+        keep_for(&state, "m1", "db", Some(30));
+
+        let refused = keep_once_allowed(&state, "m1", "db", Some(3), || {
+            Err::<(), _>(Failure::new("denied", "read-only mode"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(30));
+
+        let ((), keep) = keep_once_allowed(&state, "m1", "db", Some(3), || Ok(())).unwrap();
+        assert_eq!(keep, Some(3));
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(3));
+    }
+
+    #[test]
+    fn a_number_that_can_t_be_read_keeps_the_most() {
+        let state = State::in_memory().unwrap();
+        for stored in ["abc", "-1", ""] {
+            state.kv_set("backup.db.keep.m1", stored).unwrap();
+            assert_eq!(
+                keep_for(&state, "m1", "db", None),
+                Some(daemon_backup::MAX_KEEP),
+                "{stored:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rollback_after_a_restart_keeps_the_number_the_panel_last_sent() {
+        use tokio::sync::watch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let app_dir = dir.path().join("srv/app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("index.php"), "one").unwrap();
+        let service = ManagedService {
+            key: "x:app".into(),
+            name: "app".into(),
+            run_by: daemon_services::RunBy::Systemd {
+                unit: "app.service".into(),
+            },
+            origin: daemon_protocol::ServiceOrigin::Discovered,
+            adopted_at: 0,
+            capabilities: vec![],
+            roots: vec![app_dir.clone()],
+            config_paths: vec![],
+            data_dir: None,
+            added_artifacts: vec![],
+        };
+        let strategy = Strategy::Files {
+            paths: vec![app_dir],
+        };
+        let backups = dir.path().join("backups");
+        let jobs = std::sync::Arc::new(State::in_memory().unwrap());
+        let job = uuid::Uuid::new_v4();
+        jobs.record_job(job, "test", "restore", "{}").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let progress = daemon_jobs::Progress::new(job, jobs, tx, vec![]);
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+
+        // The panel keeps 30, and the machine has 30 backups of the app.
+        let keep = keep_for(&State::open(&path).unwrap(), "m1", "app", Some(30));
+        let snapshotter = Snapshotter::new(backups.clone(), 100, daemon_backup::DEFAULT_RETENTION);
+        let mut oldest = snapshotter
+            .keeping(keep)
+            .take(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        oldest.created_at -= 100;
+        let write = |manifest: &Manifest| {
+            let dir = snapshotter.service_dir("app").join(&manifest.id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec(manifest).unwrap(),
+            )
+            .unwrap();
+        };
+        write(&oldest);
+        for n in 1..30 {
+            write(&Manifest {
+                id: format!("newer-{n}"),
+                created_at: oldest.created_at + n,
+                files: vec![],
+                total_bytes: 0,
+                ..oldest.clone()
+            });
+        }
+
+        // After a restart, a rollback from a panel that sends no number on
+        // one restores the oldest. None of the 30 the panel lists is pruned.
+        let state = State::open(&path).unwrap();
+        let snapshotter = Snapshotter::new(backups, 100, daemon_backup::DEFAULT_RETENTION);
+        let keep = keep_for(&state, "m1", "app", None);
+        assert_eq!(keep, Some(30));
+        let (safety, _) = snapshotter
+            .keeping(keep)
+            .restore(
+                &service,
+                &strategy,
+                &oldest.id,
+                &daemon_services::systemd::SystemdAdapter::default(),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        let kept: Vec<String> = snapshotter.list("app").into_iter().map(|m| m.id).collect();
+        assert_eq!(kept.len(), 31);
+        assert!(kept.contains(&oldest.id) && kept.contains(&safety));
+        assert!((1..30).all(|n| kept.contains(&format!("newer-{n}"))));
+
+        // A local backup, which sends no number either, keeps 30 too: the
+        // pre-restore snapshot and itself make 32, and only 2 go.
+        let local = take_local(
+            &snapshotter,
+            keep_for(&state, "m1", "app", None),
+            &service,
+            &strategy,
+            "manual",
+            &mut cancel,
+            &progress,
+        )
+        .await
+        .unwrap();
+        let kept: Vec<String> = snapshotter.list("app").into_iter().map(|m| m.id).collect();
+        assert_eq!(kept.len(), 30);
+        assert!(kept.contains(&safety) && kept.contains(&local.id));
+        assert!((2..30).all(|n| kept.contains(&format!("newer-{n}"))));
+
+        // Where no number was ever sent, the default.
+        assert_eq!(keep_for(&state, "m1", "web", None), None);
+        assert_eq!(snapshotter.keeping(None).kept(), 7);
     }
 }

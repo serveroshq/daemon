@@ -12,6 +12,8 @@ mod maintenance;
 mod network;
 mod packages;
 mod ports;
+mod process_stats;
+mod restarts;
 mod service_ops;
 mod service_stats;
 mod tls_ask;
@@ -119,6 +121,23 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
         let closed = runner.close_unfinished("restarted").await;
         if closed > 0 {
             warn!(closed, "closed jobs that were running when the daemon last stopped");
+        }
+        let swept = daemon_deploy::deployer::sweep_workspaces(
+            &paths.jobs_dir(),
+            Duration::from_secs(24 * 3600),
+            std::time::SystemTime::now(),
+        );
+        if swept > 0 {
+            info!(swept, "removed workspaces left by deploys that never finished");
+        }
+        {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move {
+                let removed = app.deployer.reconcile_copies().await;
+                if !removed.is_empty() {
+                    info!(?removed, "removed copies of apps that neither the ledger nor the proxy knew of");
+                }
+            });
         }
 
         if recent_starts > 5 {

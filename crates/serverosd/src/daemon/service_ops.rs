@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use daemon_deploy::container::APP_LABEL;
@@ -101,6 +102,9 @@ pub async fn remove(
                 Vec::new()
             };
 
+            // A scaled app's copies go with its release's container.
+            let copies = release_copies(app, container).await;
+
             let mut args = vec!["rm", "-f"];
             if delete_data {
                 args.push("-v");
@@ -109,6 +113,17 @@ pub async fn remove(
             docker(&args).await?;
             let _ = registry.remove(&service.key);
             progress.line(format!("removed {container}")).await;
+            if let Some((app_name, commit, copies)) = copies {
+                for copy in &copies {
+                    let _ = docker(&["rm", "-f", copy]).await;
+                    progress.line(format!("removed {copy}, a copy of it")).await;
+                }
+                let _ = daemon_deploy::releases::ReleaseLedger::new(&app.state).set_copies(
+                    &app_name,
+                    &commit,
+                    Vec::new(),
+                );
+            }
 
             let mut deleted = usize::from(delete_data);
             for volume in &app_volumes {
@@ -376,11 +391,23 @@ pub async fn register_deploy(app: &App, spec: &DeploySpec, container: &str) -> V
         keys.push(key);
     }
 
-    let prefix = format!("{project}-");
+    // The app each container that's still there belongs to, from its
+    // label, so `shop` never claims `shop-api`'s containers.
+    let apps: BTreeMap<String, String> = docker_lines(&[
+        "ps",
+        "-a",
+        "--format",
+        &format!("{{{{.Names}}}}\t{{{{.Label \"{APP_LABEL}\"}}}}"),
+    ])
+    .await
+    .iter()
+    .filter_map(|row| row.split_once('\t'))
+    .map(|(name, app)| (name.to_string(), app.trim().to_string()))
+    .collect();
     for managed in registry.all().unwrap_or_default() {
         let ours = match &managed.run_by {
             RunBy::Compose { project: p, .. } => p == &project,
-            RunBy::Docker { container } => container.starts_with(&prefix),
+            RunBy::Docker { container } => is_release_of(&spec.service, container, &apps),
             _ => false,
         };
         if ours && managed.origin == ServiceOrigin::Created && !keys.contains(&managed.key) {
@@ -389,6 +416,22 @@ pub async fn register_deploy(app: &App, spec: &DeploySpec, container: &str) -> V
     }
 
     keys
+}
+
+/// Whether `container` is one of `service`'s releases. The deployer names
+/// them `serveros-<app>-<commit>`, with `-b` after it for a commit started
+/// again beside itself, and labels them with the app. A container that's
+/// still there is told by its label; one that's gone by its name, where the
+/// part after the app has to be a commit: up to 12 hex characters.
+fn is_release_of(service: &str, container: &str, apps: &BTreeMap<String, String>) -> bool {
+    if let Some(app) = apps.get(container).filter(|app| !app.is_empty()) {
+        return app == service;
+    }
+    let Some(rest) = container.strip_prefix(&format!("serveros-{}-", sanitise(service))) else {
+        return false;
+    };
+    let commit = rest.strip_suffix("-b").unwrap_or(rest);
+    (1..=12).contains(&commit.len()) && commit.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 pub async fn register_earlier_deploys(app: &App) -> usize {
@@ -474,6 +517,107 @@ fn sanitise(service: &str) -> String {
         .collect()
 }
 
+/// The copies of an app's live release, when `container` is that
+/// release's own container: its app, commit and copies' names.
+pub async fn release_copies(app: &App, container: &str) -> Option<(String, String, Vec<String>)> {
+    copies_of(app, container).await.ok().flatten()
+}
+
+/// As `release_copies`, failing when the container can't be read and the
+/// ledger has a live release of that name with copies, rather than saying
+/// it has none. One the ledger has no copies for has none, read or not.
+async fn copies_of(
+    app: &App,
+    container: &str,
+) -> Result<Option<(String, String, Vec<String>)>, Failure> {
+    // By name: `container` may be the container's id.
+    let format = format!("{{{{.Name}}}} {{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
+    match docker(&["inspect", "--format", &format, container]).await {
+        Ok(out) => Ok(copies_in(app, &out)),
+        Err(failure) => {
+            let ledger = daemon_deploy::releases::ReleaseLedger::new(&app.state);
+            match live_with_copies(&ledger.live_releases(), container) {
+                Some(_) => Err(failure),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// The live release named `container` that has copies, if any.
+fn live_with_copies<'a>(
+    live: &'a [(String, daemon_deploy::releases::Release)],
+    container: &str,
+) -> Option<&'a (String, daemon_deploy::releases::Release)> {
+    let name = container.trim_start_matches('/');
+    live.iter()
+        .find(|(_, r)| r.container == name && !r.copies.is_empty())
+}
+
+fn copies_in(app: &App, inspected: &str) -> Option<(String, String, Vec<String>)> {
+    let (name, service) = inspected.trim().split_once(' ')?;
+    let (name, service) = (name.trim_start_matches('/'), service.trim().to_string());
+    if service.is_empty() {
+        return None;
+    }
+    let live = daemon_deploy::releases::ReleaseLedger::new(&app.state).current(&service)?;
+    (live.container == name && !live.copies.is_empty()).then(|| {
+        let copies = live.copies.iter().map(|c| c.container.clone()).collect();
+        (service, live.commit, copies)
+    })
+}
+
+/// Starts, stops or restarts a scaled app's copies with its own container,
+/// so stopping the app takes it offline rather than leaving the proxy
+/// sending its requests to the copies.
+/// Every copy is tried; any that didn't follow fail the job.
+pub async fn act_on_copies(
+    app: &App,
+    ctx: &JobContext,
+    container: &str,
+    verb: &str,
+) -> Result<(), Failure> {
+    let Some((_, _, copies)) = copies_of(app, container).await.map_err(|failure| {
+        Failure::new(
+            "copies",
+            format!(
+                "couldn't tell whether {container} has copies to {verb} too: {}",
+                failure.message
+            ),
+        )
+    })?
+    else {
+        return Ok(());
+    };
+    let mut failed = Vec::new();
+    for copy in copies {
+        match docker(&[verb, &copy]).await {
+            Ok(_) => {
+                ctx.progress
+                    .line(format!("{verb}: {copy}, a copy of it"))
+                    .await
+            }
+            Err(failure) => {
+                ctx.progress
+                    .line(format!(
+                        "couldn't {verb} {copy}, a copy of it: {}",
+                        failure.message
+                    ))
+                    .await;
+                failed.push(copy);
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "copies",
+            format!("couldn't {verb} {}, copies of it", failed.join(", ")),
+        ))
+    }
+}
+
 async fn docker(args: &[&str]) -> Result<String, Failure> {
     let output = tokio::time::timeout(
         Duration::from_secs(120),
@@ -538,6 +682,82 @@ mod tests {
 
         assert_eq!(volumes, vec!["pgdata", "3a9e0c"]);
         assert_eq!(binds, vec!["/var/lib/pterodactyl/volumes/8f2c"]);
+    }
+
+    #[test]
+    fn an_apps_releases_are_its_own_containers_only() {
+        let none = BTreeMap::new();
+        for name in [
+            "serveros-shop-abcdef123456",
+            "serveros-shop-abcdef123456-b",
+            "serveros-shop-a1b2c3d",
+        ] {
+            assert!(is_release_of("shop", name, &none), "{name}");
+        }
+        for name in [
+            "serveros-shop-api-abcdef123456",
+            "serveros-shop-api-abcdef123456-b",
+            "serveros-shop-staging-a1b2c3d",
+            "serveros-shop",
+            "serveros-shop-",
+            "serveros-shop-abcdef1234567",
+            "serveros-shopping-abcdef123456",
+        ] {
+            assert!(!is_release_of("shop", name, &none), "{name}");
+        }
+        assert!(is_release_of(
+            "shop-api",
+            "serveros-shop-api-abcdef123456",
+            &none
+        ));
+
+        // A container that's still there goes by its label.
+        let apps = BTreeMap::from([
+            ("serveros-shop-cafe-b".to_string(), "shop-cafe".to_string()),
+            ("serveros-shop-cafe".to_string(), "shop".to_string()),
+            ("serveros-shop-abc123".to_string(), String::new()),
+        ]);
+        assert!(!is_release_of("shop", "serveros-shop-cafe-b", &apps));
+        assert!(is_release_of("shop", "serveros-shop-cafe", &apps));
+        assert!(is_release_of("shop", "serveros-shop-abc123", &apps));
+        // Names go through the same sanitising as the deployer's.
+        assert!(is_release_of("my app", "serveros-my-app-abc1234", &none));
+        assert_eq!(
+            daemon_deploy::container::container_name("my app", "abc1234"),
+            "serveros-my-app-abc1234"
+        );
+    }
+
+    #[test]
+    fn only_a_live_release_with_copies_needs_its_container_read() {
+        let release = |container: &str, copies: usize| daemon_deploy::releases::Release {
+            commit: "abc".into(),
+            image: "x".into(),
+            container: container.into(),
+            port: 21000,
+            deployed_at: 0,
+            status: "live".into(),
+            http: true,
+            compose: false,
+            health: None,
+            container_port: None,
+            network: None,
+            compose_file: None,
+            copies: (2..2 + copies as u32)
+                .map(|n| daemon_deploy::releases::Copy {
+                    container: format!("{container}-c{n}"),
+                    port: 21000 + n as u16,
+                })
+                .collect(),
+        };
+        let live = vec![
+            ("shop".to_string(), release("serveros-shop-abc", 2)),
+            ("blog".to_string(), release("serveros-blog-abc", 0)),
+        ];
+        assert!(live_with_copies(&live, "serveros-shop-abc").is_some());
+        assert!(live_with_copies(&live, "/serveros-shop-abc").is_some());
+        assert!(live_with_copies(&live, "serveros-blog-abc").is_none());
+        assert!(live_with_copies(&live, "3f2a9c1e0b7d").is_none());
     }
 
     #[test]
