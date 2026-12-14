@@ -19,8 +19,23 @@ use crate::{
     SUDOERS,
 };
 
-/// rsync's arguments for putting `staging` in place over `root`.
+/// rsync's arguments for putting `staging` in place over `root`, with its
+/// files hard-linked from the staging folder.
 pub fn apply_args(rules_file: &Path, staging: &Path, root: &Path) -> Vec<String> {
+    transfer_args(rules_file, staging, root, true, &[])
+}
+
+/// rsync's arguments for one pass of putting the copy in place: `link`
+/// hard-links the files from the staging folder (only possible on its own
+/// filesystem), and `before` are filter rules that come ahead of the
+/// apply rules (first match wins).
+fn transfer_args(
+    rules_file: &Path,
+    staging: &Path,
+    root: &Path,
+    link: bool,
+    before: &[String],
+) -> Vec<String> {
     let slash = |p: &Path| {
         let mut s = p.display().to_string();
         if !s.ends_with('/') {
@@ -28,18 +43,46 @@ pub fn apply_args(rules_file: &Path, staging: &Path, root: &Path) -> Vec<String>
         }
         s
     };
-    vec![
-        "-aAXHS".into(),
-        "--numeric-ids".into(),
-        "--delete".into(),
-        format!("--link-dest={}", staging.display()),
+    let mut args: Vec<String> = vec!["-aAXHS".into(), "--numeric-ids".into(), "--delete".into()];
+    if link {
+        args.push(format!("--link-dest={}", staging.display()));
+    }
+    args.extend([
         "--no-inc-recursive".into(),
         "--info=progress2".into(),
         "--stats".into(),
+    ]);
+    args.extend(before.iter().map(|rule| format!("--filter={rule}")));
+    args.extend([
         format!("--filter=merge {}", rules_file.display()),
         slash(staging),
         slash(root),
-    ]
+    ]);
+    args
+}
+
+/// The filter rules that limit a pass to `point` and what's under it:
+/// each folder on the way in, then the mount itself, then nothing else.
+fn only(point: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    let mut path = String::new();
+    let parts: Vec<&str> = point.trim_matches('/').split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        path.push('/');
+        path.push_str(part);
+        if i + 1 < parts.len() {
+            rules.push(format!("+ {}/", rules::pattern(&path)));
+        }
+    }
+    rules.push(format!("+ {}/***", rules::pattern(&path)));
+    rules.push("- *".into());
+    rules
+}
+
+/// The device a path is on, if it can be read.
+fn device(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.dev())
 }
 
 /// The folders the copy brought right inside /mnt and /media.
@@ -98,30 +141,76 @@ pub async fn put_in_place(
         &rules_file,
         &rules::apply_rules(&local, &carried_mounts(&staging)),
     )?;
-    let ran = rsync::run(
-        &apply_args(&rules_file, &staging, &machine.root),
-        "apply",
-        (10, 90),
-        cancel,
-        progress,
-    )
-    .await?;
-    let _ = std::fs::remove_file(&rules_file);
-    if !ran.ok() {
-        return Err(Failure::new(
+    // Hard links can't cross filesystems. When this machine's root is on
+    // another filesystem than the staging folder, everything is copied;
+    // otherwise each of its other filesystems (a data disk) is left out of
+    // the linking pass and copied into in a pass of its own.
+    let staged_on = device(&staging);
+    let link = staged_on.is_some() && device(&machine.root) == staged_on;
+    let elsewhere: Vec<String> = if link {
+        local
+            .copied
+            .iter()
+            .filter(|point| point.as_str() != "/")
+            .filter(|point| device(&machine.root.join(point.trim_start_matches('/'))) != staged_on)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let left_out: Vec<String> = elsewhere
+        .iter()
+        .map(|point| format!("- {}/", rules::pattern(point)))
+        .collect();
+    let result = async {
+        let ran = rsync::run(
+            &transfer_args(&rules_file, &staging, &machine.root, link, &left_out),
             "apply",
-            format!(
-                "the copy was only partly put in place: {} (rsync exited {})",
-                rsync::explain(ran.code),
-                ran.code
-            ),
+            (10, 90),
+            cancel,
+            progress,
         )
-        .with_output(ran.tail.clone())
-        .with_next_step(
-            "The copy is still staged here: put it in place again, or roll the move back.",
-        ));
+        .await?;
+        failed(&ran)?;
+        for point in &elsewhere {
+            if !staging.join(point.trim_start_matches('/')).is_dir() {
+                continue;
+            }
+            progress
+                .line(format!("copying {point} into place: it's on another disk"))
+                .await;
+            let pass = rsync::run(
+                &transfer_args(&rules_file, &staging, &machine.root, false, &only(point)),
+                "apply",
+                (90, 91),
+                cancel,
+                progress,
+            )
+            .await?;
+            failed(&pass)?;
+        }
+        Ok(ran)
     }
-    Ok(ran)
+    .await;
+    let _ = std::fs::remove_file(&rules_file);
+    result
+}
+
+/// A pass that didn't put everything in place fails the apply.
+fn failed(ran: &Ran) -> Result<(), Failure> {
+    if ran.ok() {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "apply",
+        format!(
+            "the copy was only partly put in place: {} (rsync exited {})",
+            rsync::explain(ran.code),
+            ran.code
+        ),
+    )
+    .with_output(ran.tail.clone())
+    .with_next_step("The copy is still staged here: put it in place again, or roll the move back."))
 }
 
 /// The daemon's own files that come along without being copied as they
@@ -316,6 +405,48 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_pass_for_another_disk_takes_only_that_disk_and_copies_it() {
+        assert_eq!(
+            only("/var/lib/postgresql"),
+            vec!["+ /var/", "+ /var/lib/", "+ /var/lib/postgresql/***", "- *",]
+        );
+        assert_eq!(only("/mnt/data"), vec!["+ /mnt/", "+ /mnt/data/***", "- *"]);
+        let rules = Path::new("/var/lib/serveros/clone/apply-rules");
+        let staging = Path::new("/var/lib/serveros/clone/root");
+        let args = transfer_args(rules, staging, Path::new("/"), false, &only("/mnt/data"));
+        assert!(!args.iter().any(|a| a.starts_with("--link-dest")));
+        // The pass's own rules come first, ahead of the apply rules.
+        let first_filter = args
+            .iter()
+            .position(|a| a.starts_with("--filter="))
+            .unwrap();
+        assert_eq!(args[first_filter], "--filter=+ /mnt/");
+        assert_eq!(
+            args[args.len() - 3],
+            "--filter=merge /var/lib/serveros/clone/apply-rules"
+        );
+        // The linking pass leaves the other disks out, ahead of the apply
+        // rules, so a /mnt mount the copy carries isn't linked across.
+        let linking = transfer_args(
+            rules,
+            staging,
+            Path::new("/"),
+            true,
+            &["- /mnt/data/".into()],
+        );
+        assert!(linking.contains(&"--link-dest=/var/lib/serveros/clone/root".to_string()));
+        let left = linking
+            .iter()
+            .position(|a| a == "--filter=- /mnt/data/")
+            .unwrap();
+        let merge = linking
+            .iter()
+            .position(|a| a.starts_with("--filter=merge"))
+            .unwrap();
+        assert!(left < merge);
     }
 
     #[test]

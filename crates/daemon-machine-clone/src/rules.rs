@@ -227,7 +227,7 @@ pub fn plan(mounts: &[Mount]) -> MountPlan {
 
 /// A path as an rsync pattern: its wildcard characters matched as they
 /// are. A backslash only escapes in a pattern that has a wildcard in it.
-fn pattern(path: &str) -> String {
+pub(crate) fn pattern(path: &str) -> String {
     if path.contains(['*', '?', '[']) {
         let mut out = String::with_capacity(path.len() + 4);
         for c in path.chars() {
