@@ -1381,12 +1381,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Deploy(DeployOp::Rollback {
                 service: service.clone(),
             }))?;
-            let domains: Vec<String> = app
+            let kept: Option<Vec<String>> = app
                 .state
                 .kv_get(&format!("deploy.{service}.domains"))
                 .ok()
                 .flatten()
-                .and_then(|j| serde_json::from_str(&j).ok())
+                .and_then(|j| serde_json::from_str(&j).ok());
+            // No domains on record (a deploy from before they were kept):
+            // the ones its site serves now, so the rollback points that
+            // site at the release it goes back to instead of taking it off.
+            let domains = kept
+                .or_else(|| app.deployer.proxy().own_domains(&service))
                 .unwrap_or_default();
             let result = app
                 .deployer
