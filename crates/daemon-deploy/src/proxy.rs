@@ -5176,15 +5176,25 @@ mod tests {
             ("switches", true, false, true, switches),
             ("maint", true, false, true, maintenance),
         ];
-        for backend in [
-            ProxyBackend::Caddy,
-            ProxyBackend::Nginx,
-            ProxyBackend::Apache,
-            ProxyBackend::Traefik,
+        // Caddy and nginx twice: on every address, and kept to 127.0.0.2
+        // (proxy_address), under `<proxy>-bound`. Linux has all of 127/8 on
+        // loopback, so the script can check nothing is left on 127.0.0.1.
+        let bound = Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        for (backend, address) in [
+            (ProxyBackend::Caddy, None),
+            (ProxyBackend::Nginx, None),
+            (ProxyBackend::Apache, None),
+            (ProxyBackend::Traefik, None),
+            (ProxyBackend::Caddy, bound),
+            (ProxyBackend::Nginx, bound),
         ] {
-            let dir = root.join(backend.label().to_lowercase());
+            let name = backend.label().to_lowercase();
+            let dir = root.join(match address {
+                Some(_) => format!("{name}-bound"),
+                None => name,
+            });
             let _ = std::fs::remove_dir_all(&dir);
-            let proxy = proxy_in(backend, &dir);
+            let proxy = proxy_in(backend, &dir).with_address(address);
             std::fs::create_dir_all(&proxy.include_dir).unwrap();
             std::fs::create_dir_all(&proxy.sites_dir).unwrap();
             std::fs::create_dir_all(&proxy.traffic_dir).unwrap();
