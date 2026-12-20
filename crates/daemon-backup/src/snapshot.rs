@@ -25,6 +25,10 @@ pub struct Manifest {
     pub total_bytes: u64,
     #[serde(default)]
     pub uploaded_to: Option<String>,
+    /// The machine that uploaded it, by the id it was enrolled with. An
+    /// S3 destination's retention only ever removes this machine's backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     /// The backup's check. `not_checked` from the moment it's taken, so a
     /// check cut off by a cancel or a restart never reads as passed. None
     /// for snapshots from before checks, and those taken before a deploy
@@ -96,7 +100,7 @@ pub fn write_manifest(dir: &Path, manifest: &Manifest) -> std::io::Result<()> {
 /// `-2`, `-3` and so on added in the order they were taken. Between two
 /// reasons started in the same second the order isn't known, and the
 /// reason's name decides, so it never changes from one listing to the next.
-fn taken_order(m: &Manifest) -> (i64, i64, &str, u32, &str) {
+pub(crate) fn taken_order(m: &Manifest) -> (i64, i64, &str, u32, &str) {
     let mut parts = m.id.splitn(3, '-');
     let started = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
     let reason = parts.next().unwrap_or_default();
@@ -713,6 +717,7 @@ impl Snapshotter {
             files,
             total_bytes: total,
             uploaded_to: None,
+            machine: None,
             // Taken to be checked: until the check says otherwise, it was
             // never checked, whatever stops the job.
             checked: (mark == Some(NOT_UPLOADED)).then_some(Outcome::NotChecked),
@@ -2353,6 +2358,7 @@ mod tests {
             files: vec![],
             total_bytes: 0,
             uploaded_to: None,
+            machine: None,
             checked: None,
             took_ms: None,
         };

@@ -300,6 +300,7 @@ mod tests {
                 .collect(),
             total_bytes: 0,
             uploaded_to: None,
+            machine: None,
             checked: None,
             took_ms: None,
         }

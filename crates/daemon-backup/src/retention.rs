@@ -58,6 +58,7 @@ mod tests {
             files: vec![],
             total_bytes: 0,
             uploaded_to: None,
+            machine: None,
             checked: Some(Outcome::Passed),
             took_ms: None,
         }
