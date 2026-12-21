@@ -379,6 +379,13 @@ fn auto_updates() -> Option<bool> {
 
         return Some(enabled);
     }
+    if Path::new("/usr/bin/pacman").exists() {
+        // Arch has no unattended upgrade of its own; pacman-contrib's
+        // paccache.timer only cleans the cache. Nothing installs updates
+        // by itself unless the owner set up a timer of their own, which
+        // isn't ours to guess.
+        return Some(false);
+    }
 
     None
 }

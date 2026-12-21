@@ -75,6 +75,8 @@ fn manager() -> Option<&'static str> {
         Some("dnf")
     } else if Path::new("/usr/bin/yum").exists() {
         Some("yum")
+    } else if Path::new("/usr/bin/pacman").exists() {
+        Some("pacman")
     } else {
         None
     }
@@ -121,7 +123,7 @@ pub async fn package_updates(
     let manager = manager().ok_or_else(|| {
         Failure::new(
             "packages",
-            "no supported package manager (apt, dnf, yum) on this machine",
+            "no supported package manager (apt, dnf, yum, pacman) on this machine",
         )
     })?;
     let mut cancel = ctx.cancel.clone();
@@ -157,6 +159,35 @@ pub async fn package_updates(
                 .collect();
             let packages = lines.iter().filter_map(|l| parse_apt_line(l)).collect();
             (lines, security, packages)
+        }
+        "pacman" => {
+            // Never `pacman -Sy` on a check: syncing the real database
+            // without upgrading is a partial upgrade, which Arch warns
+            // against. checkupdates (pacman-contrib) does the same against a
+            // throwaway copy, and plain -Qu compares with what's already
+            // here. Neither changes the machine.
+            let listed = if Path::new("/usr/bin/checkupdates").exists() {
+                list(&mut cancel, "checkupdates", &[], &[], 300).await?
+            } else {
+                list(&mut cancel, "pacman", &["-Qu", "--color=never"], &[], 120).await?
+            };
+            // Both exit 0 when everything is up to date and 1 when there's
+            // nothing to list, so only a failed start or a timeout is a
+            // failure here.
+            if !matches!(listed.code(), Some(0 | 1)) {
+                return Err(listing_failed("pacman -Qu", &listed));
+            }
+            let lines: Vec<String> = listed
+                .stdout()
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .cloned()
+                .collect();
+            // Pacman's repositories don't carry a security flag (Arch has
+            // no separate security pocket; advisories are published apart
+            // from the package list), so nothing is marked as one here.
+            let packages = lines.iter().filter_map(|l| parse_pacman_line(l)).collect();
+            (lines, Vec::new(), packages)
         }
         _ => {
             // check-update exits 100 when there are updates, 0 when there
@@ -259,6 +290,21 @@ pub async fn package_updates(
                     ],
                     None,
                     APT_ENV,
+                    ctx.timeout,
+                    &mut cancel,
+                    progress,
+                    None,
+                )
+                .await
+            }
+            ("pacman", _) => {
+                // Pacman has no security-only upgrade: Arch publishes no
+                // separate security pocket, so both cases upgrade everything.
+                run_child(
+                    "pacman",
+                    &["-Syu", "--noconfirm"],
+                    None,
+                    &[],
                     ctx.timeout,
                     &mut cancel,
                     progress,
@@ -373,7 +419,7 @@ pub async fn install_packages(
     let manager = manager().ok_or_else(|| {
         Failure::new(
             "unsupported",
-            "no supported package manager (apt, dnf, yum) on this machine",
+            "no supported package manager (apt, dnf, yum, pacman) on this machine",
         )
     })?;
     check_names(packages)?;
@@ -398,6 +444,20 @@ pub async fn install_packages(
             &args,
             None,
             APT_ENV,
+            ctx.timeout,
+            &mut cancel,
+            progress,
+            None,
+        )
+        .await
+    } else if manager == "pacman" {
+        let mut args = vec!["-S", "--noconfirm", "--needed"];
+        args.extend(&names);
+        run_child(
+            "pacman",
+            &args,
+            None,
+            &[],
             ctx.timeout,
             &mut cancel,
             progress,
@@ -461,7 +521,7 @@ pub async fn add_packages(ctx: &JobContext, packages: &[String]) -> Result<Packa
     let manager = manager().ok_or_else(|| {
         Failure::new(
             "unsupported",
-            "no supported package manager (apt, dnf, yum) on this machine",
+            "no supported package manager (apt, dnf, yum, pacman) on this machine",
         )
     })?;
     if packages.len() > MAX_ADD_PACKAGES {
@@ -570,6 +630,26 @@ pub async fn add_packages(ctx: &JobContext, packages: &[String]) -> Result<Packa
             &args,
             None,
             APT_ENV,
+            ctx.timeout,
+            &mut cancel,
+            progress,
+            None,
+        )
+        .await
+    } else if manager == "pacman" {
+        progress.phase("install", Some(30)).await;
+        // pacman -Sy followed by -S is a partial upgrade, which Arch warns
+        // against: sync and install in one -Syu, or not at all. --needed
+        // leaves packages that are already installed alone, and --noconfirm
+        // answers every prompt. Names the repositories don't have make it
+        // exit non-zero, which is checked below.
+        let mut args = vec!["-Syu", "--noconfirm", "--needed"];
+        args.extend(&names);
+        run_child(
+            "pacman",
+            &args,
+            None,
+            &[],
             ctx.timeout,
             &mut cancel,
             progress,
@@ -742,6 +822,21 @@ fn versionlock_args(hold: bool, names: &[String]) -> Vec<String> {
     args
 }
 
+/// pacman installs one version by name as `name=version`. An older version
+/// is a downgrade, which pacman refuses unless it's run with `-uu`.
+fn pacman_install_versions_args(packages: &[PackageVersion], allow_downgrade: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        if allow_downgrade { "-Syu" } else { "-S" }.into(),
+        "--noconfirm".into(),
+    ];
+    if allow_downgrade {
+        // A second -u: pacman's switch for letting versions go backwards.
+        args.push("-u".into());
+    }
+    args.extend(packages.iter().map(|p| format!("{}={}", p.name, p.version)));
+    args
+}
+
 async fn run_args(
     ctx: &JobContext,
     cancel: &mut watch::Receiver<bool>,
@@ -823,7 +918,7 @@ pub async fn install_versions(
     let manager = manager().ok_or_else(|| {
         Failure::new(
             "unsupported",
-            "no supported package manager (apt, dnf, yum) on this machine",
+            "no supported package manager (apt, dnf, yum, pacman) on this machine",
         )
     })?;
     check_versions(packages)?;
@@ -834,19 +929,23 @@ pub async fn install_versions(
     let hold_secs = Duration::from_secs(120);
 
     // dnf and yum install an older version when asked to by name, so what
-    // allow_downgrade forbids has to be worked out first.
-    let (upgrades, downgrades): (Vec<&PackageVersion>, Vec<&PackageVersion>) = if manager == "apt" {
-        (packages.iter().collect(), Vec::new())
-    } else {
-        let installed = rpm_installed_by_name(&names, &mut cancel).await?;
-        packages.iter().partition(|p| {
-            installed.get(&p.name).is_none_or(|versions| {
-                versions
-                    .iter()
-                    .any(|v| compare_evr(&p.version, v) != Ordering::Less)
+    // allow_downgrade forbids has to be worked out first. pacman never
+    // downgrades a package unless told to, and a version not in the
+    // repositories can't be installed by name anyway, so it goes through
+    // the apt path (no downgrade list).
+    let (upgrades, downgrades): (Vec<&PackageVersion>, Vec<&PackageVersion>) =
+        if manager == "apt" || manager == "pacman" {
+            (packages.iter().collect(), Vec::new())
+        } else {
+            let installed = rpm_installed_by_name(&names, &mut cancel).await?;
+            packages.iter().partition(|p| {
+                installed.get(&p.name).is_none_or(|versions| {
+                    versions
+                        .iter()
+                        .any(|v| compare_evr(&p.version, v) != Ordering::Less)
+                })
             })
-        })
-    };
+        };
     if !downgrades.is_empty() && !allow_downgrade {
         let listed: Vec<String> = downgrades.iter().map(|p| rpm_spec(p)).collect();
         return Err(Failure::new(
@@ -893,6 +992,14 @@ pub async fn install_versions(
     } else if manager == "apt" {
         let args = apt_install_versions_args(packages, allow_downgrade);
         let outcome = run_args(ctx, &mut cancel, "apt-get", &args, APT_ENV, ctx.timeout).await;
+        if !outcome.success() {
+            result = Err(install_failed(manager, outcome));
+        }
+    } else if manager == "pacman" {
+        // pacman takes name=version, and only installs versions its
+        // repositories offer. A downgrade needs -uu on the command.
+        let args = pacman_install_versions_args(packages, allow_downgrade);
+        let outcome = run_args(ctx, &mut cancel, "pacman", &args, &[], ctx.timeout).await;
         if !outcome.success() {
             result = Err(install_failed(manager, outcome));
         }
@@ -955,7 +1062,7 @@ pub async fn hold_packages(
     let manager = manager().ok_or_else(|| {
         Failure::new(
             "unsupported",
-            "no supported package manager (apt, dnf, yum) on this machine",
+            "no supported package manager (apt, dnf, yum, pacman) on this machine",
         )
     })?;
     check_names(packages)?;
@@ -965,6 +1072,17 @@ pub async fn hold_packages(
 
     let (program, args) = if manager == "apt" {
         ("apt-mark", apt_mark_args(hold, packages))
+    } else if manager == "pacman" {
+        // pacman has no hold command: holding a package means naming it in
+        // pacman.conf's IgnorePkg, which is the machine owner's file to
+        // edit, not the daemon's. Say so rather than pretending.
+        return Err(Failure::new(
+            "unsupported",
+            "pacman has no hold command: add the packages to IgnorePkg in /etc/pacman.conf instead",
+        )
+        .with_next_step(
+            "Edit /etc/pacman.conf, add the package names to IgnorePkg, then run pacman -Syu.",
+        ));
     } else {
         let Some(current) = holds(manager, &mut cancel).await else {
             return Err(Failure::new(
@@ -1097,6 +1215,27 @@ async fn installed_matching(
             return Vec::new();
         };
         let installed = parse_dpkg_installed(queried.stdout());
+        return wanted
+            .iter()
+            .filter_map(|p| {
+                let version = installed.get(&p.name)?;
+                Some(PackageVersion {
+                    name: p.name.clone(),
+                    version: version.clone(),
+                })
+            })
+            .collect();
+    }
+
+    if manager == "pacman" {
+        let mut args = vec!["-Q", "--color=never"];
+        args.extend(names.iter().map(String::as_str));
+        let Ok(queried) = list(cancel, "pacman", &args, &[], 60).await else {
+            return Vec::new();
+        };
+        // pacman -Q exits 1 when any name isn't installed; the ones that
+        // are still get a line.
+        let installed = parse_pacman_installed(queried.stdout());
         return wanted
             .iter()
             .filter_map(|p| {
@@ -1256,8 +1395,14 @@ async fn reboot_required(manager: &str, cancel: &mut watch::Receiver<bool>) -> b
     {
         return true;
     }
+    // Debian and Ubuntu leave the file above; Arch has no such file, and
+    // pacman has no needs-restarting, so a newer kernel is the only sign
+    // there is.
     if manager == "apt" {
         return false;
+    }
+    if manager == "pacman" {
+        return kernel_changed().unwrap_or(false);
     }
 
     let captured = if Path::new("/usr/bin/needs-restarting").exists() {
@@ -1304,6 +1449,21 @@ async fn held(manager: &str, cancel: &mut watch::Receiver<bool>) -> Vec<String> 
 /// The hold list, or None where packages can't be held (dnf/yum without the
 /// versionlock plugin, which is how `versionlock list` failing reads).
 async fn holds(manager: &str, cancel: &mut watch::Receiver<bool>) -> Option<Vec<Hold>> {
+    if manager == "pacman" {
+        // pacman holds packages through IgnorePkg in pacman.conf. Nothing
+        // is held when the setting is absent. A package listed there stays
+        // put until it's taken out by hand, which is the owner's call, so
+        // the daemon only reads the setting: it never rewrites the file.
+        return Some(
+            pacman_ignore_pkg()
+                .into_iter()
+                .map(|name| Hold {
+                    entry: name.clone(),
+                    name,
+                })
+                .collect(),
+        );
+    }
     let captured = if manager == "apt" {
         list(cancel, "apt-mark", &["showhold"], APT_ENV, 60).await
     } else {
@@ -1326,6 +1486,84 @@ async fn holds(manager: &str, cancel: &mut watch::Receiver<bool>) -> Option<Vec<
     }
 }
 
+/// The packages in `/etc/pacman.conf`'s `IgnorePkg` setting, which is how
+/// pacman holds a package at its version.
+fn pacman_ignore_pkg() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/etc/pacman.conf") else {
+        return Vec::new();
+    };
+    parse_pacman_ignore_pkg(&text)
+}
+
+fn parse_pacman_ignore_pkg(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_setting = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("IgnorePkg") {
+            in_setting = true;
+            if let Some((_, value)) = rest.split_once('=') {
+                names.extend(
+                    value
+                        .split_whitespace()
+                        .filter(|n| valid_package_name(n))
+                        .map(str::to_string),
+                );
+            }
+            continue;
+        }
+        // A continuation line of a multi-line setting.
+        if in_setting && !line.contains('=') {
+            names.extend(
+                line.split_whitespace()
+                    .filter(|n| valid_package_name(n))
+                    .map(str::to_string),
+            );
+        } else {
+            in_setting = false;
+        }
+    }
+    names
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Whether the running kernel is older than the newest one installed:
+/// the only reboot signal Arch gives. None when it can't be told.
+fn kernel_changed() -> Option<bool> {
+    let running = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()?
+        .trim()
+        .to_string();
+    let mut newest: Option<String> = None;
+    for dir in ["/usr/lib/modules", "/lib/modules"] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name == running {
+                continue;
+            }
+            // Only names that look like a version, and newer than what runs.
+            if name.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && rpmvercmp(&name, &running) == Ordering::Greater
+                && newest
+                    .as_deref()
+                    .is_none_or(|n| rpmvercmp(&name, n) == Ordering::Greater)
+            {
+                newest = Some(name);
+            }
+        }
+    }
+    Some(newest.is_some())
+}
+
 fn os_release() -> Option<OsRelease> {
     ["/etc/os-release", "/usr/lib/os-release"]
         .iter()
@@ -1334,6 +1572,48 @@ fn os_release() -> Option<OsRelease> {
 }
 
 const RPM_QUERY_FORMAT: &str = "%{NAME}.%{ARCH} %{EPOCH}:%{VERSION}-%{RELEASE}\\n";
+
+/// `pacman -Qu --color=never`: `name old-version -> new-version`. The
+/// version strings can carry `:`, `+`, `~` and `.`, so they're taken as
+/// the whole second and fourth words.
+fn parse_pacman_line(line: &str) -> Option<PackageUpdate> {
+    let mut words = line.split_whitespace();
+    let name = words.next()?;
+    let installed = words.next()?;
+    let arrow = words.next()?;
+    let candidate = words.next()?;
+    if arrow != "->"
+        || words.next().is_some()
+        || name.is_empty()
+        || !candidate.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !installed.starts_with(|c: char| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(PackageUpdate {
+        name: name.to_string(),
+        installed: Some(installed.to_string()),
+        candidate: candidate.to_string(),
+        security: false,
+        arch: None,
+        services: None,
+    })
+}
+
+/// `pacman -Q --color=never`: one `name version` pair per installed package.
+fn parse_pacman_installed(lines: &[String]) -> HashMap<String, String> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (name, version) = (words.next()?, words.next()?);
+            (words.next().is_none()
+                && valid_package_name(name)
+                && version.starts_with(|c: char| c.is_ascii_alphanumeric()))
+            .then(|| (name.to_string(), version.to_string()))
+        })
+        .collect()
+}
 
 /// `openssl/noble-updates,noble-security 3.0.13-0ubuntu3.5 amd64 [upgradable from: 3.0.13-0ubuntu3.4]`
 fn parse_apt_line(line: &str) -> Option<PackageUpdate> {
@@ -1659,6 +1939,80 @@ mod tests {
         let many: Vec<PackageVersion> = (0..501).map(|i| pv(&format!("p{i}"), "1.0")).collect();
         assert!(check_versions(&many).is_err());
         assert!(check_versions(&many[..500]).is_ok());
+    }
+
+    #[test]
+    fn pacman_lines_parse_with_versions_and_no_security() {
+        let update = parse_pacman_line("openssl 3.5.4-1 -> 3.5.4-2").unwrap();
+        assert_eq!(
+            update,
+            PackageUpdate {
+                name: "openssl".into(),
+                installed: Some("3.5.4-1".into()),
+                candidate: "3.5.4-2".into(),
+                security: false,
+                arch: None,
+                services: None,
+            }
+        );
+
+        let with_epoch = parse_pacman_line("systemd 257.4-1 -> 257.5-2").unwrap();
+        assert_eq!(with_epoch.candidate, "257.5-2");
+
+        assert!(parse_pacman_line("").is_none());
+        assert!(parse_pacman_line("openssl 3.5.4-1").is_none());
+        assert!(parse_pacman_line("openssl 3.5.4-1 => 3.5.4-2").is_none());
+        assert!(parse_pacman_line("openssl 3.5.4-1 -> 3.5.4-2 extra").is_none());
+        assert!(
+            parse_pacman_line("-evil 1-1 -> 2-1").is_some(),
+            "the name check is elsewhere"
+        );
+    }
+
+    #[test]
+    fn pacman_installed_versions_parse_from_query_output() {
+        let installed = parse_pacman_installed(&lines(
+            "openssl 3.5.4-1\n\
+             systemd 257.5-2\n\
+             package 'nothere' was not found\n\
+             a b c\n",
+        ));
+        assert_eq!(installed["openssl"], "3.5.4-1");
+        assert_eq!(installed["systemd"], "257.5-2");
+        assert_eq!(installed.len(), 2);
+        assert!(!installed.contains_key("package"));
+        assert!(!installed.contains_key("a"));
+    }
+
+    #[test]
+    fn pacman_installs_one_version_by_name_equals_version() {
+        let packages = [pv("openssl", "3.5.4-2"), pv("systemd", "257.5-2")];
+        assert_eq!(
+            pacman_install_versions_args(&packages, false),
+            vec!["-S", "--noconfirm", "openssl=3.5.4-2", "systemd=257.5-2"]
+        );
+        assert_eq!(
+            pacman_install_versions_args(&packages[..1], true),
+            vec!["-Syu", "--noconfirm", "-u", "openssl=3.5.4-2"]
+        );
+    }
+
+    #[test]
+    fn pacman_ignore_pkg_reads_the_setting_and_its_continuations() {
+        assert_eq!(
+            parse_pacman_ignore_pkg(
+                "#IgnorePkg   =\n\
+                 IgnorePkg = nginx openssl\n\
+                 # a comment\n\
+                 [core]\n",
+            ),
+            vec!["nginx", "openssl"]
+        );
+        assert_eq!(
+            parse_pacman_ignore_pkg("IgnorePkg = nginx\n  openssl\n  linux-lts\n[extra]\n"),
+            vec!["linux-lts", "nginx", "openssl"]
+        );
+        assert!(parse_pacman_ignore_pkg("[options]\n").is_empty());
     }
 
     #[test]

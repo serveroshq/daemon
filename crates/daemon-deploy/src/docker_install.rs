@@ -20,7 +20,11 @@ pub const PACKAGES: &[&str] = &[
     "docker-compose-plugin",
 ];
 
-/// How the machine installs packages from Docker's repository.
+/// Arch's own packages, which are Docker's upstream build: `docker`
+/// carries the Engine and Compose, `docker-buildx` the Buildx plugin.
+const ARCH_PACKAGES: &[&str] = &["docker", "docker-buildx"];
+
+/// How the machine installs Docker's packages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Distro {
     /// `dist` is the repository's folder (ubuntu or debian), `codename` the
@@ -29,6 +33,9 @@ pub enum Distro {
     /// `dist` is fedora, rhel or centos (Rocky, Alma and Oracle Linux use
     /// CentOS's).
     Dnf { dist: String },
+    /// Arch and its derivatives: Docker is in the distribution's own
+    /// repositories, not Docker's.
+    Pacman,
 }
 
 fn field(os_release: &str, key: &str) -> Option<String> {
@@ -44,7 +51,7 @@ fn unsupported(name: &str) -> Failure {
     Failure::new(
         "install",
         format!(
-            "ServerOS installs Docker on Debian, Ubuntu, Fedora and the RHEL family, and this machine runs {name}"
+            "ServerOS installs Docker on Debian, Ubuntu, Arch, Fedora and the RHEL family, and this machine runs {name}"
         ),
     )
     .with_next_step("Install Docker yourself (docs.docker.com/engine/install), then try again.")
@@ -82,6 +89,9 @@ pub fn distro(os_release: &str) -> Result<Distro, Failure> {
     match id.as_str() {
         "ubuntu" => return apt("ubuntu", ubuntu_codename()),
         "debian" | "raspbian" => return apt("debian", field(os_release, "VERSION_CODENAME")),
+        "arch" | "manjaro" | "endeavouros" | "garuda" | "cachyos" | "artix" => {
+            return Ok(Distro::Pacman)
+        }
         "fedora" => {
             return Ok(Distro::Dnf {
                 dist: "fedora".into(),
@@ -101,6 +111,9 @@ pub fn distro(os_release: &str) -> Result<Distro, Failure> {
         // no packages for it.
         "amzn" => return Err(unsupported(&name)),
         _ => {}
+    }
+    if like.contains(&"arch") {
+        return Ok(Distro::Pacman);
     }
     if like.contains(&"ubuntu") {
         return apt("ubuntu", field(os_release, "UBUNTU_CODENAME"));
@@ -151,6 +164,14 @@ dnf)
   # shellcheck disable=SC2086
   dnf install -y $SOS_PACKAGES
   ;;
+pacman)
+  if ! command -v pacman >/dev/null 2>&1; then
+    echo "installing Docker needs pacman" >&2
+    exit 3
+  fi
+  # shellcheck disable=SC2086
+  pacman -Syu --noconfirm --needed $SOS_PACKAGES
+  ;;
 *)
   echo "unknown package manager $SOS_PM" >&2
   exit 3
@@ -174,6 +195,12 @@ pub(crate) fn script_env(distro: &Distro, packages: &[&str]) -> Vec<(&'static st
         Distro::Dnf { dist } => vec![
             ("SOS_PM", "dnf".into()),
             ("SOS_DIST", dist.clone()),
+            ("SOS_CODENAME", String::new()),
+            ("SOS_PACKAGES", packages),
+        ],
+        Distro::Pacman => vec![
+            ("SOS_PM", "pacman".into()),
+            ("SOS_DIST", String::new()),
             ("SOS_CODENAME", String::new()),
             ("SOS_PACKAGES", packages),
         ],
@@ -201,8 +228,30 @@ static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The packages to install, given what's here: none when Docker runs with
 /// both plugins, the missing plugins when Docker runs without them, and
-/// everything otherwise.
-pub(crate) fn needed(running: bool, compose: bool, buildx: bool) -> Vec<&'static str> {
+/// everything otherwise. `distro` picks the names: Docker's repository
+/// calls them `docker-ce` and `docker-compose-plugin`, Arch's own
+/// repositories just `docker` and `docker-buildx`.
+pub(crate) fn needed(
+    distro: &Distro,
+    running: bool,
+    compose: bool,
+    buildx: bool,
+) -> Vec<&'static str> {
+    if matches!(distro, Distro::Pacman) {
+        // Arch's docker package brings Compose; only Buildx is a separate
+        // package there.
+        if running && compose && buildx {
+            return Vec::new();
+        }
+        if running {
+            return if buildx {
+                Vec::new()
+            } else {
+                vec!["docker-buildx"]
+            };
+        }
+        return ARCH_PACKAGES.to_vec();
+    }
     if !running {
         return PACKAGES.to_vec();
     }
@@ -226,7 +275,11 @@ pub async fn install(
     let running = preflight::docker_version(cancel).await.ok();
     let compose = preflight::has_plugin("compose", cancel).await;
     let buildx = preflight::has_plugin("buildx", cancel).await;
-    let packages = needed(running.is_some(), compose, buildx);
+    let os_release = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .unwrap_or_default();
+    let distro = distro(&os_release)?;
+    let packages = needed(&distro, running.is_some(), compose, buildx);
     if packages.is_empty() {
         let version = running.unwrap_or_default();
         progress
@@ -240,10 +293,6 @@ pub async fn install(
         });
     }
 
-    let os_release = std::fs::read_to_string("/etc/os-release")
-        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
-        .unwrap_or_default();
-    let distro = distro(&os_release)?;
     if let Distro::Apt { codename, .. } = &distro {
         if !plain_word(codename) {
             return Err(unsupported(codename));
@@ -251,14 +300,18 @@ pub async fn install(
     }
 
     progress.phase("install", Some(20)).await;
+    let from = if matches!(distro, Distro::Pacman) {
+        "the distribution's own repositories"
+    } else {
+        "Docker's package repository"
+    };
     progress
         .line(match &running {
             Some(version) => format!(
-                "Docker {version} is running; adding {} from Docker's package repository",
+                "Docker {version} is running; adding {} from {from}",
                 packages.join(" and ")
             ),
-            None => "installing Docker Engine, Compose and Buildx from Docker's package repository"
-                .to_string(),
+            None => format!("installing Docker Engine, Compose and Buildx from {from}"),
         })
         .await;
     let env = script_env(&distro, &packages);
@@ -360,6 +413,10 @@ mod tests {
             ("ID=\"centos\"\nID_LIKE=\"rhel fedora\"\n", dnf("centos")),
             ("ID=\"ol\"\nID_LIKE=\"fedora\"\n", dnf("centos")),
             ("ID=nobara\nID_LIKE=\"fedora\"\n", dnf("fedora")),
+            ("NAME=\"Arch Linux\"\nID=arch\n", Distro::Pacman),
+            ("NAME=\"CachyOS\"\nID=cachyos\nID_LIKE=arch\n", Distro::Pacman),
+            ("ID=manjaro\nID_LIKE=arch\n", Distro::Pacman),
+            ("ID=endeavouros\nID_LIKE=arch\n", Distro::Pacman),
         ];
         for (text, want) in cases {
             assert_eq!(distro(text).unwrap(), want, "{text}");
@@ -370,7 +427,6 @@ mod tests {
     fn other_systems_are_refused_with_a_next_step() {
         for text in [
             "PRETTY_NAME=\"Alpine Linux v3.20\"\nID=alpine\n",
-            "NAME=\"Arch Linux\"\nID=arch\n",
             "PRETTY_NAME=\"Amazon Linux 2023\"\nID=\"amzn\"\nID_LIKE=\"fedora\"\n",
             "ID=ubuntu\n",
             "",
@@ -390,14 +446,32 @@ mod tests {
 
     #[test]
     fn installs_everything_or_only_whats_missing() {
-        assert_eq!(needed(false, false, false), PACKAGES);
-        assert_eq!(needed(false, true, true), PACKAGES);
-        assert!(needed(true, true, true).is_empty());
-        assert_eq!(needed(true, true, false), ["docker-buildx-plugin"]);
+        let docker = apt("ubuntu", "noble");
+        assert_eq!(needed(&docker, false, false, false), PACKAGES);
+        assert_eq!(needed(&docker, false, true, true), PACKAGES);
+        assert!(needed(&docker, true, true, true).is_empty());
+        assert_eq!(needed(&docker, true, true, false), ["docker-buildx-plugin"]);
         assert_eq!(
-            needed(true, false, false),
+            needed(&docker, true, false, false),
             ["docker-buildx-plugin", "docker-compose-plugin"]
         );
+    }
+
+    #[test]
+    fn arch_installs_its_own_docker_packages() {
+        assert_eq!(needed(&Distro::Pacman, false, false, false), ARCH_PACKAGES);
+        assert!(needed(&Distro::Pacman, true, true, true).is_empty());
+        assert_eq!(
+            needed(&Distro::Pacman, true, true, false),
+            ["docker-buildx"]
+        );
+        // Arch's docker package brings Compose, so a missing Compose alone
+        // needs no package of its own.
+        assert!(needed(&Distro::Pacman, true, false, true).is_empty());
+
+        let env = script_env(&Distro::Pacman, ARCH_PACKAGES);
+        assert_eq!(env[0], ("SOS_PM", "pacman".to_string()));
+        assert_eq!(env[3], ("SOS_PACKAGES", "docker docker-buildx".to_string()));
     }
 
     #[test]

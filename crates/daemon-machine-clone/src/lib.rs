@@ -208,13 +208,17 @@ pub(crate) fn on_path(program: &str) -> bool {
     .any(|dir| Path::new(dir).join(program).is_file())
 }
 
-/// Installs packages from the machine's own repositories (apt only).
+/// Installs packages from the machine's own repositories: apt, dnf, yum or
+/// pacman.
 pub(crate) async fn install(
     packages: &[&str],
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
 ) -> Result<(), Failure> {
-    if !on_path("apt-get") {
+    let manager = ["apt-get", "dnf", "yum", "pacman"]
+        .into_iter()
+        .find(|m| on_path(m));
+    let Some(manager) = manager else {
         return Err(Failure::new(
             "install",
             format!("{} isn't installed here", packages.join(" and ")),
@@ -223,19 +227,28 @@ pub(crate) async fn install(
             "Install {} on this machine, then try again.",
             packages.join(" and ")
         )));
-    }
+    };
     progress
         .line(format!("installing {}", packages.join(", ")))
         .await;
-    let script = format!(
-        "apt-get update -q && apt-get install -y -q --no-install-recommends {}",
-        packages.join(" ")
-    );
+    let joined = packages.join(" ");
+    let script = match manager {
+        "apt-get" => {
+            format!("apt-get update -q && apt-get install -y -q --no-install-recommends {joined}")
+        }
+        "pacman" => format!("pacman -Sy --noconfirm --needed {joined}"),
+        _ => format!("{manager} install -y {joined}"),
+    };
+    let env: &[(&str, &str)] = if manager == "apt-get" {
+        &[("DEBIAN_FRONTEND", "noninteractive")]
+    } else {
+        &[]
+    };
     let outcome = run_child(
         "sh",
         &["-c", &script],
         None,
-        &[("DEBIAN_FRONTEND", "noninteractive")],
+        env,
         Duration::from_secs(600),
         cancel,
         progress,
@@ -264,8 +277,10 @@ fn installing(cmdline: &[u8]) -> bool {
     let base = |a: &&str| a.rsplit('/').next().unwrap_or_default().to_string();
     let first = args.first().map(base).unwrap_or_default();
     let second = args.get(1).map(base).unwrap_or_default();
-    matches!(first.as_str(), "dpkg" | "apt" | "apt-get" | "aptitude")
-        || first == "unattended-upgrade"
+    matches!(
+        first.as_str(),
+        "dpkg" | "apt" | "apt-get" | "aptitude" | "pacman" | "dnf" | "yum"
+    ) || first == "unattended-upgrade"
         || second == "unattended-upgrade"
 }
 
@@ -359,6 +374,8 @@ mod tests {
     fn only_package_installs_count_as_installing() {
         assert!(installing(b"/usr/bin/dpkg\0--configure\0-a\0"));
         assert!(installing(b"apt-get\0install\0nginx\0"));
+        assert!(installing(b"/usr/bin/pacman\0-Syu\0--noconfirm\0"));
+        assert!(installing(b"dnf\0install\0nginx\0"));
         assert!(installing(
             b"/usr/bin/python3\0/usr/bin/unattended-upgrade\0--download-only\0"
         ));

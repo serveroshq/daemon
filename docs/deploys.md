@@ -281,7 +281,7 @@ Deploys fetch the one commit, shallow, as before. Then:
   repository's own host).
 - **Git LFS**, when a `.gitattributes` in the checkout says `filter=lfs` and
   `lfs` is on: `git lfs pull`. A machine without git-lfs gets it from its
-  package manager (apt, dnf, yum or apk), as the reverse proxies are
+  package manager (apt, dnf, yum, apk or pacman), as the reverse proxies are
   installed; if that fails, the deploy says to install it or turn LFS off.
 
 Everything git is given (the key, the token as an auth header) goes through
@@ -347,9 +347,12 @@ Installs Docker Engine with its Compose and Buildx plugins (`docker-ce
 docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`)
 from Docker's own package repository, as docs.docker.com sets it up: apt on
 Debian, Ubuntu and their derivatives (Mint, Pop!_OS, Raspberry Pi OS), dnf
-on Fedora, RHEL, CentOS Stream, Rocky, Alma and Oracle Linux. A machine
-that already lists Docker's repository keeps its own entry. Then it starts
-Docker (`systemctl enable --now docker`) and checks `docker version`.
+on Fedora, RHEL, CentOS Stream, Rocky, Alma and Oracle Linux. On Arch and
+its derivatives (Manjaro, EndeavourOS, CachyOS, Garuda, Artix) it installs
+`docker` and `docker-buildx` from the distribution's own repositories.
+A machine that already lists Docker's repository keeps its own entry. Then
+it starts Docker (`systemctl enable --now docker`) and checks
+`docker version`.
 
 When Docker already runs with both plugins it changes nothing; when it runs
 without one, only the missing plugin is added. Any other system is refused

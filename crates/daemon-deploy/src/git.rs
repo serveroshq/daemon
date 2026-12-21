@@ -594,8 +594,10 @@ elif command -v yum >/dev/null 2>&1; then
   yum install -y git-lfs
 elif command -v apk >/dev/null 2>&1; then
   apk add --no-cache git-lfs
+elif command -v pacman >/dev/null 2>&1; then
+  pacman -Syu --noconfirm --needed git-lfs
 else
-  echo "installing git-lfs needs apt, dnf, yum or apk" >&2
+  echo "installing git-lfs needs apt, dnf, yum, apk or pacman" >&2
   exit 3
 fi
 "#;
