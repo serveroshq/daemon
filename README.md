@@ -170,7 +170,8 @@ firewall = "ufw"     # ufw | nftables | iptables | none
 - **Cloudflare Tunnel**: the `tunnel` job (`action: up` with the
   tunnel's token, or `down`) runs `cloudflared` as the
   `serveros-tunnel` systemd unit, installed from Cloudflare's package
-  repository (apt, dnf or yum) if it's missing. The token is kept
+  repository (apt, dnf or yum; Arch's own extra repository with pacman) if it's missing. On Arch
+  it installs with `pacman -S --needed` and no sync, so it never upgrades the rest of the machine. The token is kept
   root-only in `/etc/serveros/tunnel.env` and read by the unit, so it's
   never on a command line, in a log or in the job ledger. While the tunnel
   is up, Caddy serves every app domain over plain HTTP on port 80 (the

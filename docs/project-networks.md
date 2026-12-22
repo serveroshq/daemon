@@ -68,7 +68,7 @@ behind.
 
 ### What it makes
 
-- `wireguard-tools`, if `wg` is missing, with apt, dnf or yum.
+- `wireguard-tools`, if `wg` is missing, with apt, dnf, yum or pacman.
 - A private key for the network, made on the machine the first time and
   kept in `/var/lib/serveros/networks/{network}.key` (0600, in a 0700
   folder). It is never sent anywhere; the job answers with the public key.
