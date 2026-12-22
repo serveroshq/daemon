@@ -208,16 +208,32 @@ pub(crate) fn on_path(program: &str) -> bool {
     .any(|dir| Path::new(dir).join(program).is_file())
 }
 
-/// Installs packages from the machine's own repositories: apt, dnf, yum or
-/// pacman.
+/// The shell command that installs `packages` with `manager`. No sync with
+/// pacman: `-Syu` would upgrade the whole machine to install a helper, and
+/// `-Sy` then `-S` is a partial upgrade.
+fn install_script(manager: &str, packages: &[&str]) -> String {
+    let joined = packages.join(" ");
+    if manager == "apt-get" {
+        format!("apt-get update -q && apt-get install -y -q --no-install-recommends {joined}")
+    } else {
+        format!("pacman -S --noconfirm --needed {joined}")
+    }
+}
+
+/// Installs packages from the machine's own repositories: apt, or pacman
+/// on Arch.
 pub(crate) async fn install(
     packages: &[&str],
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
 ) -> Result<(), Failure> {
-    let manager = ["apt-get", "dnf", "yum", "pacman"]
-        .into_iter()
-        .find(|m| on_path(m));
+    let manager = if on_path("apt-get") {
+        Some("apt-get")
+    } else if on_path("pacman") {
+        Some("pacman")
+    } else {
+        None
+    };
     let Some(manager) = manager else {
         return Err(Failure::new(
             "install",
@@ -231,14 +247,7 @@ pub(crate) async fn install(
     progress
         .line(format!("installing {}", packages.join(", ")))
         .await;
-    let joined = packages.join(" ");
-    let script = match manager {
-        "apt-get" => {
-            format!("apt-get update -q && apt-get install -y -q --no-install-recommends {joined}")
-        }
-        "pacman" => format!("pacman -Sy --noconfirm --needed {joined}"),
-        _ => format!("{manager} install -y {joined}"),
-    };
+    let script = install_script(manager, packages);
     let env: &[(&str, &str)] = if manager == "apt-get" {
         &[("DEBIAN_FRONTEND", "noninteractive")]
     } else {
@@ -258,11 +267,17 @@ pub(crate) async fn install(
     if outcome.success() {
         Ok(())
     } else {
+        let next = if manager == "pacman" {
+            "On Arch, install the waiting updates first (pacman -Syu), then try again."
+        } else {
+            "Check the output: a name the machine's repositories don't have, or a broken package, needs a person."
+        };
         Err(Failure::new(
             "install",
             format!("couldn't install {}", packages.join(", ")),
         )
-        .with_output(outcome.tail().to_vec()))
+        .with_output(outcome.tail().to_vec())
+        .with_next_step(next))
     }
 }
 
@@ -279,7 +294,7 @@ fn installing(cmdline: &[u8]) -> bool {
     let second = args.get(1).map(base).unwrap_or_default();
     matches!(
         first.as_str(),
-        "dpkg" | "apt" | "apt-get" | "aptitude" | "pacman" | "dnf" | "yum"
+        "dpkg" | "apt" | "apt-get" | "aptitude" | "pacman"
     ) || first == "unattended-upgrade"
         || second == "unattended-upgrade"
 }
@@ -374,8 +389,7 @@ mod tests {
     fn only_package_installs_count_as_installing() {
         assert!(installing(b"/usr/bin/dpkg\0--configure\0-a\0"));
         assert!(installing(b"apt-get\0install\0nginx\0"));
-        assert!(installing(b"/usr/bin/pacman\0-Syu\0--noconfirm\0"));
-        assert!(installing(b"dnf\0install\0nginx\0"));
+        assert!(installing(b"/usr/bin/pacman\0-S\0--noconfirm\0"));
         assert!(installing(
             b"/usr/bin/python3\0/usr/bin/unattended-upgrade\0--download-only\0"
         ));
@@ -383,6 +397,18 @@ mod tests {
             b"/usr/bin/python3\0/usr/share/unattended-upgrades/unattended-upgrade-shutdown\0--wait-for-signal\0"
         ));
         assert!(!installing(b"/usr/sbin/packagekitd\0"));
+    }
+
+    #[test]
+    fn package_installs_use_apt_or_pacman_without_a_sync() {
+        assert_eq!(
+            install_script("apt-get", &["rsync", "sudo"]),
+            "apt-get update -q && apt-get install -y -q --no-install-recommends rsync sudo"
+        );
+        assert_eq!(
+            install_script("pacman", &["rsync", "sudo"]),
+            "pacman -S --noconfirm --needed rsync sudo"
+        );
     }
 
     #[test]

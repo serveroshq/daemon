@@ -348,11 +348,11 @@ docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`)
 from Docker's own package repository, as docs.docker.com sets it up: apt on
 Debian, Ubuntu and their derivatives (Mint, Pop!_OS, Raspberry Pi OS), dnf
 on Fedora, RHEL, CentOS Stream, Rocky, Alma and Oracle Linux. On Arch and
-its derivatives (Manjaro, EndeavourOS, CachyOS, Garuda, Artix) it installs
-`docker` and `docker-buildx` from the distribution's own repositories.
-A machine that already lists Docker's repository keeps its own entry. Then
-it starts Docker (`systemctl enable --now docker`) and checks
-`docker version`.
+its derivatives (Manjaro, EndeavourOS, CachyOS, Garuda) it installs
+`docker`, `docker-buildx` and `docker-compose` from the distribution's own
+repositories. A machine that already lists Docker's repository keeps its
+own entry. Then it starts Docker (`systemctl enable --now docker`) and
+checks `docker version`.
 
 When Docker already runs with both plugins it changes nothing; when it runs
 without one, only the missing plugin is added. Any other system is refused

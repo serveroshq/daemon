@@ -21,8 +21,9 @@ pub const PACKAGES: &[&str] = &[
 ];
 
 /// Arch's own packages, which are Docker's upstream build: `docker`
-/// carries the Engine and Compose, `docker-buildx` the Buildx plugin.
-const ARCH_PACKAGES: &[&str] = &["docker", "docker-buildx"];
+/// carries the Engine, `docker-buildx` the Buildx plugin and
+/// `docker-compose` the Compose plugin (as `/usr/lib/docker/cli-plugins/docker-compose`).
+const ARCH_PACKAGES: &[&str] = &["docker", "docker-buildx", "docker-compose"];
 
 /// How the machine installs Docker's packages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,9 +90,9 @@ pub fn distro(os_release: &str) -> Result<Distro, Failure> {
     match id.as_str() {
         "ubuntu" => return apt("ubuntu", ubuntu_codename()),
         "debian" | "raspbian" => return apt("debian", field(os_release, "VERSION_CODENAME")),
-        "arch" | "manjaro" | "endeavouros" | "garuda" | "cachyos" | "artix" => {
-            return Ok(Distro::Pacman)
-        }
+        "arch" | "manjaro" | "endeavouros" | "garuda" | "cachyos" => return Ok(Distro::Pacman),
+        // Artix has no systemd, so the script can't start Docker there.
+        "artix" => return Err(unsupported(&name)),
         "fedora" => {
             return Ok(Distro::Dnf {
                 dist: "fedora".into(),
@@ -169,8 +170,9 @@ pacman)
     echo "installing Docker needs pacman" >&2
     exit 3
   fi
+  # No sync: -Syu would upgrade the whole machine to install Docker.
   # shellcheck disable=SC2086
-  pacman -Syu --noconfirm --needed $SOS_PACKAGES
+  pacman -S --noconfirm --needed $SOS_PACKAGES
   ;;
 *)
   echo "unknown package manager $SOS_PM" >&2
@@ -238,19 +240,19 @@ pub(crate) fn needed(
     buildx: bool,
 ) -> Vec<&'static str> {
     if matches!(distro, Distro::Pacman) {
-        // Arch's docker package brings Compose; only Buildx is a separate
-        // package there.
-        if running && compose && buildx {
-            return Vec::new();
+        // Arch keeps Compose in its own package (docker-compose), separate
+        // from docker like Buildx is.
+        if !running {
+            return ARCH_PACKAGES.to_vec();
         }
-        if running {
-            return if buildx {
-                Vec::new()
-            } else {
-                vec!["docker-buildx"]
-            };
+        let mut packages = Vec::new();
+        if !buildx {
+            packages.push("docker-buildx");
         }
-        return ARCH_PACKAGES.to_vec();
+        if !compose {
+            packages.push("docker-compose");
+        }
+        return packages;
     }
     if !running {
         return PACKAGES.to_vec();
@@ -265,6 +267,13 @@ pub(crate) fn needed(
     packages
 }
 
+/// Docker is already running with both plugins, so nothing has to be
+/// installed: that's settled before the distro is even looked at, so a
+/// working Docker on a system the installer doesn't know is left alone.
+pub(crate) fn already_installed(running: bool, compose: bool, buildx: bool) -> bool {
+    running && compose && buildx
+}
+
 pub async fn install(
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
@@ -275,6 +284,18 @@ pub async fn install(
     let running = preflight::docker_version(cancel).await.ok();
     let compose = preflight::has_plugin("compose", cancel).await;
     let buildx = preflight::has_plugin("buildx", cancel).await;
+    if already_installed(running.is_some(), compose, buildx) {
+        let version = running.unwrap_or_default();
+        progress
+            .line(format!(
+                "Docker {version} is already running, with Compose and Buildx"
+            ))
+            .await;
+        return Ok(Installed {
+            version,
+            installed: false,
+        });
+    }
     let os_release = std::fs::read_to_string("/etc/os-release")
         .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
         .unwrap_or_default();
@@ -332,11 +353,14 @@ pub async fn install(
             return Err(Failure::new("cancelled", "Docker install cancelled")
                 .with_output(outcome.tail().to_vec()));
         }
+        let next = if matches!(distro, Distro::Pacman) {
+            "On Arch, install the waiting updates first (pacman -Syu), then try again."
+        } else {
+            "Install Docker yourself (docs.docker.com/engine/install), then try again."
+        };
         return Err(Failure::new("install", "could not install Docker")
             .with_output(outcome.tail().to_vec())
-            .with_next_step(
-                "Install Docker yourself (docs.docker.com/engine/install), then try again.",
-            ));
+            .with_next_step(next));
     }
 
     progress.phase("verify", Some(90)).await;
@@ -429,6 +453,8 @@ mod tests {
             "PRETTY_NAME=\"Alpine Linux v3.20\"\nID=alpine\n",
             "PRETTY_NAME=\"Amazon Linux 2023\"\nID=\"amzn\"\nID_LIKE=\"fedora\"\n",
             "ID=ubuntu\n",
+            // Artix has no systemd, so Docker can't be started there.
+            "NAME=\"Artix Linux\"\nID=artix\nID_LIKE=arch\n",
             "",
         ] {
             let failure = distro(text).unwrap_err();
@@ -459,19 +485,46 @@ mod tests {
 
     #[test]
     fn arch_installs_its_own_docker_packages() {
-        assert_eq!(needed(&Distro::Pacman, false, false, false), ARCH_PACKAGES);
+        assert_eq!(
+            needed(&Distro::Pacman, false, false, false),
+            ["docker", "docker-buildx", "docker-compose"]
+        );
         assert!(needed(&Distro::Pacman, true, true, true).is_empty());
         assert_eq!(
             needed(&Distro::Pacman, true, true, false),
             ["docker-buildx"]
         );
-        // Arch's docker package brings Compose, so a missing Compose alone
-        // needs no package of its own.
-        assert!(needed(&Distro::Pacman, true, false, true).is_empty());
+        // Arch keeps Compose in its own package, so a missing Compose
+        // needs docker-compose.
+        assert_eq!(
+            needed(&Distro::Pacman, true, false, true),
+            ["docker-compose"]
+        );
+        assert_eq!(
+            needed(&Distro::Pacman, true, false, false),
+            ["docker-buildx", "docker-compose"]
+        );
 
         let env = script_env(&Distro::Pacman, ARCH_PACKAGES);
         assert_eq!(env[0], ("SOS_PM", "pacman".to_string()));
-        assert_eq!(env[3], ("SOS_PACKAGES", "docker docker-buildx".to_string()));
+        assert_eq!(
+            env[3],
+            (
+                "SOS_PACKAGES",
+                "docker docker-buildx docker-compose".to_string()
+            )
+        );
+        assert!(INSTALL_SCRIPT.contains("pacman -S --noconfirm --needed $SOS_PACKAGES"));
+    }
+
+    #[test]
+    fn a_working_docker_with_both_plugins_is_left_alone_before_the_distro_is_checked() {
+        assert!(already_installed(true, true, true));
+        assert!(!already_installed(true, false, true));
+        assert!(!already_installed(true, true, false));
+        assert!(!already_installed(false, true, true));
+        // So a system the installer doesn't know still passes when Docker works.
+        assert!(needed(&apt("ubuntu", "noble"), true, true, true).is_empty());
     }
 
     #[test]

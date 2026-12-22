@@ -115,6 +115,68 @@ fn listing_failed(what: &str, captured: &Captured) -> Failure {
     Failure::new("packages", message).with_output(captured.stderr().to_vec())
 }
 
+/// A private pacman database used only to check for updates: a folder
+/// whose `local` is a link to the real one, so `-Qu` reads the installed
+/// versions from there and the sync doesn't touch the real database. It's
+/// 0755, not 0700: pacman downloads the sync databases as its unprivileged
+/// download user, which couldn't write into a root-only folder.
+const PACMAN_CHECK_DB: &str = "/var/lib/serveros/pacman-check";
+const PACMAN_REAL_LOCAL: &str = "/var/lib/pacman/local";
+
+fn pacman_check_db() -> Result<(), Failure> {
+    let dir = Path::new(PACMAN_CHECK_DB);
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Failure::new("packages", format!("couldn't make {PACMAN_CHECK_DB}: {e}")))?;
+    let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    let local = dir.join("local");
+    if std::fs::symlink_metadata(&local).is_err() {
+        std::os::unix::fs::symlink(PACMAN_REAL_LOCAL, &local).map_err(|e| {
+            Failure::new(
+                "packages",
+                format!("couldn't link {PACMAN_REAL_LOCAL} into {PACMAN_CHECK_DB}: {e}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Arch doesn't support partial upgrades: installing chosen updates, an
+/// exact version, or only security updates would leave the rest of the
+/// machine out of step with the repositories. Those jobs are refused with
+/// a message to install all updates instead.
+fn pacman_unsupported(manager: &str, job: &str) -> Option<Failure> {
+    (manager == "pacman").then(|| {
+        Failure::new(
+            "unsupported",
+            format!(
+                "Arch doesn't support partial upgrades, so pacman can't {job}: install all waiting updates instead"
+            ),
+        )
+        .with_next_step("Install all updates instead of picking some.")
+    })
+}
+
+/// `pacman -Sy --dbpath …` has to exit 0: a failed sync means the update
+/// list would be wrong, so the check fails rather than looking up to date.
+fn pacman_sync_ok(code: Option<i32>) -> bool {
+    code == Some(0)
+}
+
+/// `pacman -Qu --dbpath …` exits 0 when there are updates and 1 when there
+/// are none; anything else is a failure.
+fn pacman_qu_ok(code: Option<i32>) -> bool {
+    matches!(code, Some(0 | 1))
+}
+
+/// The command to add packages on Arch: no sync (`-Syu` would upgrade the
+/// whole machine, and `-Sy` then `-S` is a partial upgrade), `--needed` to
+/// leave installed packages alone, `--noconfirm` for every prompt.
+fn pacman_add_args<'a>(names: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["-S", "--noconfirm", "--needed"];
+    args.extend(names.iter().copied());
+    args
+}
+
 pub async fn package_updates(
     ctx: &JobContext,
     apply: bool,
@@ -161,26 +223,43 @@ pub async fn package_updates(
             (lines, security, packages)
         }
         "pacman" => {
-            // Never `pacman -Sy` on a check: syncing the real database
-            // without upgrading is a partial upgrade, which Arch warns
-            // against. checkupdates (pacman-contrib) does the same against a
-            // throwaway copy, and plain -Qu compares with what's already
-            // here. Neither changes the machine.
-            let listed = if Path::new("/usr/bin/checkupdates").exists() {
-                list(&mut cancel, "checkupdates", &[], &[], 300).await?
-            } else {
-                list(&mut cancel, "pacman", &["-Qu", "--color=never"], &[], 120).await?
-            };
-            // Both exit 0 when everything is up to date and 1 when there's
-            // nothing to list, so only a failed start or a timeout is a
-            // failure here.
-            if !matches!(listed.code(), Some(0 | 1)) {
+            // Never `pacman -Sy` on the real database: syncing it without
+            // upgrading is a partial upgrade, which Arch warns against.
+            // Instead sync a private copy of the database (the real local
+            // one is linked in, so installed versions are read from it) and
+            // list against that. It needs nothing from pacman-contrib, and
+            // the real database is left alone.
+            pacman_check_db()?;
+            let synced = list(
+                &mut cancel,
+                "pacman",
+                &["-Sy", "--dbpath", PACMAN_CHECK_DB, "--logfile", "/dev/null"],
+                &[],
+                300,
+            )
+            .await?;
+            if !pacman_sync_ok(synced.code()) {
+                return Err(listing_failed("pacman -Sy", &synced));
+            }
+            // -Qu exits 0 when there are updates and 1 when there are none;
+            // anything else is a failure (and a bad sync is caught above).
+            let listed = list(
+                &mut cancel,
+                "pacman",
+                &["-Qu", "--dbpath", PACMAN_CHECK_DB, "--color=never"],
+                &[],
+                120,
+            )
+            .await?;
+            if !pacman_qu_ok(listed.code()) {
                 return Err(listing_failed("pacman -Qu", &listed));
             }
+            // A package in IgnorePkg ends in " [ignored]": pacman won't
+            // upgrade it with -Syu, so it isn't an update waiting.
             let lines: Vec<String> = listed
                 .stdout()
                 .iter()
-                .filter(|l| !l.trim().is_empty())
+                .filter(|l| !l.trim().is_empty() && parse_pacman_line(l).is_some())
                 .cloned()
                 .collect();
             // Pacman's repositories don't carry a security flag (Arch has
@@ -297,9 +376,13 @@ pub async fn package_updates(
                 )
                 .await
             }
-            ("pacman", _) => {
-                // Pacman has no security-only upgrade: Arch publishes no
-                // separate security pocket, so both cases upgrade everything.
+            ("pacman", true) => {
+                // Arch has no security-only upgrade: someone who picked only
+                // security updates mustn't get a full upgrade, kernel included.
+                return Err(pacman_unsupported(manager, "install only security updates")
+                    .expect("manager is pacman"));
+            }
+            ("pacman", false) => {
                 run_child(
                     "pacman",
                     &["-Syu", "--noconfirm"],
@@ -423,6 +506,9 @@ pub async fn install_packages(
         )
     })?;
     check_names(packages)?;
+    if let Some(refusal) = pacman_unsupported(manager, "install chosen updates") {
+        return Err(refusal);
+    }
 
     let mut cancel = ctx.cancel.clone();
     let progress = &ctx.progress;
@@ -444,20 +530,6 @@ pub async fn install_packages(
             &args,
             None,
             APT_ENV,
-            ctx.timeout,
-            &mut cancel,
-            progress,
-            None,
-        )
-        .await
-    } else if manager == "pacman" {
-        let mut args = vec!["-S", "--noconfirm", "--needed"];
-        args.extend(&names);
-        run_child(
-            "pacman",
-            &args,
-            None,
-            &[],
             ctx.timeout,
             &mut cancel,
             progress,
@@ -638,13 +710,7 @@ pub async fn add_packages(ctx: &JobContext, packages: &[String]) -> Result<Packa
         .await
     } else if manager == "pacman" {
         progress.phase("install", Some(30)).await;
-        // pacman -Sy followed by -S is a partial upgrade, which Arch warns
-        // against: sync and install in one -Syu, or not at all. --needed
-        // leaves packages that are already installed alone, and --noconfirm
-        // answers every prompt. Names the repositories don't have make it
-        // exit non-zero, which is checked below.
-        let mut args = vec!["-Syu", "--noconfirm", "--needed"];
-        args.extend(&names);
+        let args = pacman_add_args(&names);
         run_child(
             "pacman",
             &args,
@@ -684,13 +750,16 @@ pub async fn add_packages(ctx: &JobContext, packages: &[String]) -> Result<Packa
             return Err(Failure::new("cancelled", "package install cancelled").with_output(tail))
         }
         other => {
+            let next = if manager == "pacman" {
+                "Check the output: pacman installs without syncing, so a package may not be found until the machine's waiting updates are installed first."
+            } else {
+                "Check the output: a name the machine's repositories don't have, or a broken package, needs a person."
+            };
             return Err(
                 Failure::new("apply", format!("{manager} install did not complete"))
                     .with_output(other.tail().to_vec())
-                    .with_next_step(
-                        "Check the output: a name the machine's repositories don't have, or a broken package, needs a person.",
-                    ),
-            )
+                    .with_next_step(next),
+            );
         }
     }
 
@@ -822,21 +891,6 @@ fn versionlock_args(hold: bool, names: &[String]) -> Vec<String> {
     args
 }
 
-/// pacman installs one version by name as `name=version`. An older version
-/// is a downgrade, which pacman refuses unless it's run with `-uu`.
-fn pacman_install_versions_args(packages: &[PackageVersion], allow_downgrade: bool) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        if allow_downgrade { "-Syu" } else { "-S" }.into(),
-        "--noconfirm".into(),
-    ];
-    if allow_downgrade {
-        // A second -u: pacman's switch for letting versions go backwards.
-        args.push("-u".into());
-    }
-    args.extend(packages.iter().map(|p| format!("{}={}", p.name, p.version)));
-    args
-}
-
 async fn run_args(
     ctx: &JobContext,
     cancel: &mut watch::Receiver<bool>,
@@ -922,6 +976,9 @@ pub async fn install_versions(
         )
     })?;
     check_versions(packages)?;
+    if let Some(refusal) = pacman_unsupported(manager, "install an exact version") {
+        return Err(refusal);
+    }
 
     let mut cancel = ctx.cancel.clone();
     let names: Vec<String> = packages.iter().map(|p| p.name.clone()).collect();
@@ -929,23 +986,19 @@ pub async fn install_versions(
     let hold_secs = Duration::from_secs(120);
 
     // dnf and yum install an older version when asked to by name, so what
-    // allow_downgrade forbids has to be worked out first. pacman never
-    // downgrades a package unless told to, and a version not in the
-    // repositories can't be installed by name anyway, so it goes through
-    // the apt path (no downgrade list).
-    let (upgrades, downgrades): (Vec<&PackageVersion>, Vec<&PackageVersion>) =
-        if manager == "apt" || manager == "pacman" {
-            (packages.iter().collect(), Vec::new())
-        } else {
-            let installed = rpm_installed_by_name(&names, &mut cancel).await?;
-            packages.iter().partition(|p| {
-                installed.get(&p.name).is_none_or(|versions| {
-                    versions
-                        .iter()
-                        .any(|v| compare_evr(&p.version, v) != Ordering::Less)
-                })
+    // allow_downgrade forbids has to be worked out first.
+    let (upgrades, downgrades): (Vec<&PackageVersion>, Vec<&PackageVersion>) = if manager == "apt" {
+        (packages.iter().collect(), Vec::new())
+    } else {
+        let installed = rpm_installed_by_name(&names, &mut cancel).await?;
+        packages.iter().partition(|p| {
+            installed.get(&p.name).is_none_or(|versions| {
+                versions
+                    .iter()
+                    .any(|v| compare_evr(&p.version, v) != Ordering::Less)
             })
-        };
+        })
+    };
     if !downgrades.is_empty() && !allow_downgrade {
         let listed: Vec<String> = downgrades.iter().map(|p| rpm_spec(p)).collect();
         return Err(Failure::new(
@@ -992,14 +1045,6 @@ pub async fn install_versions(
     } else if manager == "apt" {
         let args = apt_install_versions_args(packages, allow_downgrade);
         let outcome = run_args(ctx, &mut cancel, "apt-get", &args, APT_ENV, ctx.timeout).await;
-        if !outcome.success() {
-            result = Err(install_failed(manager, outcome));
-        }
-    } else if manager == "pacman" {
-        // pacman takes name=version, and only installs versions its
-        // repositories offer. A downgrade needs -uu on the command.
-        let args = pacman_install_versions_args(packages, allow_downgrade);
-        let outcome = run_args(ctx, &mut cancel, "pacman", &args, &[], ctx.timeout).await;
         if !outcome.success() {
             result = Err(install_failed(manager, outcome));
         }
@@ -1396,8 +1441,8 @@ async fn reboot_required(manager: &str, cancel: &mut watch::Receiver<bool>) -> b
         return true;
     }
     // Debian and Ubuntu leave the file above; Arch has no such file, and
-    // pacman has no needs-restarting, so a newer kernel is the only sign
-    // there is.
+    // pacman has no needs-restarting, so the running kernel's modules
+    // folder being gone is the only sign there is.
     if manager == "apt" {
         return false;
     }
@@ -1450,12 +1495,19 @@ async fn held(manager: &str, cancel: &mut watch::Receiver<bool>) -> Vec<String> 
 /// versionlock plugin, which is how `versionlock list` failing reads).
 async fn holds(manager: &str, cancel: &mut watch::Receiver<bool>) -> Option<Vec<Hold>> {
     if manager == "pacman" {
-        // pacman holds packages through IgnorePkg in pacman.conf. Nothing
-        // is held when the setting is absent. A package listed there stays
-        // put until it's taken out by hand, which is the owner's call, so
-        // the daemon only reads the setting: it never rewrites the file.
+        // pacman holds packages through IgnorePkg in pacman.conf. A package
+        // listed there stays put until it's taken out by hand, which is the
+        // owner's call, so the daemon only reads the setting: it never
+        // rewrites the file. `pacman-conf` prints the real list, one name
+        // per line, and knows about includes and continuation lines.
+        let captured = list(cancel, "pacman-conf", &["IgnorePkg"], &[], 60)
+            .await
+            .ok()?;
+        if captured.code() != Some(0) {
+            return None;
+        }
         return Some(
-            pacman_ignore_pkg()
+            parse_pacman_conf_names(captured.stdout())
                 .into_iter()
                 .map(|name| Hold {
                     entry: name.clone(),
@@ -1486,82 +1538,40 @@ async fn holds(manager: &str, cancel: &mut watch::Receiver<bool>) -> Option<Vec<
     }
 }
 
-/// The packages in `/etc/pacman.conf`'s `IgnorePkg` setting, which is how
-/// pacman holds a package at its version.
-fn pacman_ignore_pkg() -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string("/etc/pacman.conf") else {
-        return Vec::new();
-    };
-    parse_pacman_ignore_pkg(&text)
-}
-
-fn parse_pacman_ignore_pkg(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut in_setting = false;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("IgnorePkg") {
-            in_setting = true;
-            if let Some((_, value)) = rest.split_once('=') {
-                names.extend(
-                    value
-                        .split_whitespace()
-                        .filter(|n| valid_package_name(n))
-                        .map(str::to_string),
-                );
-            }
-            continue;
-        }
-        // A continuation line of a multi-line setting.
-        if in_setting && !line.contains('=') {
-            names.extend(
-                line.split_whitespace()
-                    .filter(|n| valid_package_name(n))
-                    .map(str::to_string),
-            );
-        } else {
-            in_setting = false;
-        }
-    }
-    names
-        .into_iter()
+/// `pacman-conf IgnorePkg`: the names in IgnorePkg, one per line (empty
+/// when the setting is absent).
+fn parse_pacman_conf_names(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|name| valid_package_name(name))
+        .map(str::to_string)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
 }
 
-/// Whether the running kernel is older than the newest one installed:
-/// the only reboot signal Arch gives. None when it can't be told.
+/// Whether the running kernel's modules are gone: the only reboot signal
+/// Arch gives. A kernel update replaces `/usr/lib/modules/<version>`, so
+/// if the running kernel's folder isn't there any more, it was upgraded
+/// (or removed). None when it can't be told.
 fn kernel_changed() -> Option<bool> {
     let running = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()?
         .trim()
         .to_string();
-    let mut newest: Option<String> = None;
-    for dir in ["/usr/lib/modules", "/lib/modules"] {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.is_empty() || name == running {
-                continue;
-            }
-            // Only names that look like a version, and newer than what runs.
-            if name.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && rpmvercmp(&name, &running) == Ordering::Greater
-                && newest
-                    .as_deref()
-                    .is_none_or(|n| rpmvercmp(&name, n) == Ordering::Greater)
-            {
-                newest = Some(name);
-            }
-        }
+    if running.is_empty() {
+        return None;
     }
-    Some(newest.is_some())
+    Some(kernel_reboot_needed(&running, |version| {
+        Path::new("/usr/lib/modules").join(version).is_dir()
+    }))
+}
+
+/// Given the running kernel's release and whether its modules folder is
+/// still there, is a reboot needed?
+fn kernel_reboot_needed(running: &str, modules_present: impl Fn(&str) -> bool) -> bool {
+    !modules_present(running)
 }
 
 fn os_release() -> Option<OsRelease> {
@@ -1573,17 +1583,22 @@ fn os_release() -> Option<OsRelease> {
 
 const RPM_QUERY_FORMAT: &str = "%{NAME}.%{ARCH} %{EPOCH}:%{VERSION}-%{RELEASE}\\n";
 
-/// `pacman -Qu --color=never`: `name old-version -> new-version`. The
-/// version strings can carry `:`, `+`, `~` and `.`, so they're taken as
-/// the whole second and fourth words.
+/// `pacman -Qu --color=never`: `name old-version -> new-version`, and a
+/// package in IgnorePkg ends in ` [ignored]`. The version strings can carry
+/// `:`, `+`, `~` and `.`, so they're taken as the whole second and fourth
+/// words. Ignored packages are held: `pacman -Syu` doesn't upgrade them, so
+/// they aren't updates waiting and are left out.
 fn parse_pacman_line(line: &str) -> Option<PackageUpdate> {
     let mut words = line.split_whitespace();
     let name = words.next()?;
     let installed = words.next()?;
     let arrow = words.next()?;
     let candidate = words.next()?;
+    let ignored = words.next();
     if arrow != "->"
-        || words.next().is_some()
+        || ignored.is_some_and(|w| w != "[ignored]")
+        || (ignored.is_some() && words.next().is_some())
+        || ignored == Some("[ignored]")
         || name.is_empty()
         || !candidate.starts_with(|c: char| c.is_ascii_alphanumeric())
         || !installed.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -1964,6 +1979,10 @@ mod tests {
         assert!(parse_pacman_line("openssl 3.5.4-1 => 3.5.4-2").is_none());
         assert!(parse_pacman_line("openssl 3.5.4-1 -> 3.5.4-2 extra").is_none());
         assert!(
+            parse_pacman_line("openssl 3.5.4-1 -> 3.5.4-2 [ignored]").is_none(),
+            "held packages aren't upgraded by -Syu"
+        );
+        assert!(
             parse_pacman_line("-evil 1-1 -> 2-1").is_some(),
             "the name check is elsewhere"
         );
@@ -1985,34 +2004,66 @@ mod tests {
     }
 
     #[test]
-    fn pacman_installs_one_version_by_name_equals_version() {
-        let packages = [pv("openssl", "3.5.4-2"), pv("systemd", "257.5-2")];
+    fn pacman_check_exit_codes_mean_updates_none_or_failure() {
+        // -Sy has to exit 0; -Qu exits 0 with updates, 1 with none.
+        assert!(pacman_sync_ok(Some(0)));
+        assert!(!pacman_sync_ok(Some(1)));
+        assert!(!pacman_sync_ok(None), "timed out or unstartable");
+
+        assert!(pacman_qu_ok(Some(0)), "updates waiting");
+        assert!(pacman_qu_ok(Some(1)), "up to date");
+        assert!(!pacman_qu_ok(Some(2)), "pacman failed");
+        assert!(!pacman_qu_ok(None));
+    }
+
+    #[test]
+    fn pacman_refuses_partial_upgrades_and_other_managers_are_left_alone() {
+        for job in [
+            "install chosen updates",
+            "install an exact version",
+            "install only security updates",
+        ] {
+            let refusal = pacman_unsupported("pacman", job).expect("pacman can't do this");
+            assert_eq!(refusal.phase, "unsupported");
+            assert!(refusal.message.contains("partial upgrades"));
+            assert!(refusal.message.contains(job));
+            assert!(refusal.next_step.unwrap().contains("all updates"));
+        }
+        for manager in ["apt", "dnf", "yum"] {
+            assert!(pacman_unsupported(manager, "install chosen updates").is_none());
+        }
+    }
+
+    #[test]
+    fn pacman_add_packages_uses_no_sync_and_the_exact_names() {
         assert_eq!(
-            pacman_install_versions_args(&packages, false),
-            vec!["-S", "--noconfirm", "openssl=3.5.4-2", "systemd=257.5-2"]
+            pacman_add_args(&["git", "unzip"]),
+            vec!["-S", "--noconfirm", "--needed", "git", "unzip"]
         );
+        // No sync flag: not -Sy and not -Syu.
+        assert!(!pacman_add_args(&["git"]).iter().any(|a| a.contains('y')));
+    }
+
+    #[test]
+    fn pacman_conf_names_reads_pacman_conf_ignore_pkg_output() {
         assert_eq!(
-            pacman_install_versions_args(&packages[..1], true),
-            vec!["-Syu", "--noconfirm", "-u", "openssl=3.5.4-2"]
+            parse_pacman_conf_names(&lines("nginx\nopenssl\nlinux-lts\n")),
+            vec!["linux-lts", "nginx", "openssl"]
+        );
+        assert!(parse_pacman_conf_names(&lines("")).is_empty());
+        // Blank lines and anything that isn't a package name are skipped.
+        assert_eq!(
+            parse_pacman_conf_names(&lines("nginx\n\n  openssl  \nnot a name\n")),
+            vec!["nginx", "openssl"]
         );
     }
 
     #[test]
-    fn pacman_ignore_pkg_reads_the_setting_and_its_continuations() {
-        assert_eq!(
-            parse_pacman_ignore_pkg(
-                "#IgnorePkg   =\n\
-                 IgnorePkg = nginx openssl\n\
-                 # a comment\n\
-                 [core]\n",
-            ),
-            vec!["nginx", "openssl"]
-        );
-        assert_eq!(
-            parse_pacman_ignore_pkg("IgnorePkg = nginx\n  openssl\n  linux-lts\n[extra]\n"),
-            vec!["linux-lts", "nginx", "openssl"]
-        );
-        assert!(parse_pacman_ignore_pkg("[options]\n").is_empty());
+    fn pacman_reboots_when_the_running_kernels_modules_are_gone() {
+        // The running kernel's folder is there: no reboot, even with another kernel installed.
+        assert!(!kernel_reboot_needed("6.12.1-arch1-1", |_| true));
+        // The running kernel's folder is gone: it was upgraded, reboot.
+        assert!(kernel_reboot_needed("6.12.1-arch1-1", |_| false));
     }
 
     #[test]

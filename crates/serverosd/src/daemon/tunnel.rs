@@ -45,9 +45,9 @@ elif command -v yum >/dev/null 2>&1; then
   curl -fsSL https://pkg.cloudflare.com/cloudflared-ascii.repo -o /etc/yum.repos.d/cloudflared.repo
   yum install -y cloudflared
 elif command -v pacman >/dev/null 2>&1; then
-  # Arch carries cloudflared in its own extra repository, so it updates
-  # with the rest of the machine.
-  pacman -Syu --noconfirm --needed cloudflared
+  # Arch carries cloudflared in its own extra repository. No sync: -Syu
+  # would upgrade the whole machine to install one tool.
+  pacman -S --noconfirm --needed cloudflared
 else
   echo "installing cloudflared needs apt, dnf, yum or pacman" >&2
   exit 3
@@ -546,7 +546,7 @@ mod tests {
         ));
         assert!(INSTALL_SCRIPT.contains("https://pkg.cloudflare.com/cloudflared-ascii.repo"));
         assert!(INSTALL_SCRIPT.contains("install -y -q cloudflared"));
-        assert!(INSTALL_SCRIPT.contains("pacman -Syu --noconfirm --needed cloudflared"));
+        assert!(INSTALL_SCRIPT.contains("pacman -S --noconfirm --needed cloudflared"));
     }
 
     #[test]

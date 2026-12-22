@@ -411,7 +411,7 @@ async fn ensure_wireguard_tools<E: Exec>(
     } else if exec.has(&["/usr/bin/pacman"]) {
         exec.run(
             "pacman",
-            &args(&["-Syu", "--noconfirm", "--needed", "wireguard-tools"]),
+            &args(&["-S", "--noconfirm", "--needed", "wireguard-tools"]),
             INSTALL,
         )
         .await
@@ -1315,7 +1315,7 @@ mod tests {
         assert!(ensure_wireguard_tools(&fake, None).await.is_err());
         assert_eq!(
             fake.take(),
-            vec!["pacman -Syu --noconfirm --needed wireguard-tools"]
+            vec!["pacman -S --noconfirm --needed wireguard-tools"]
         );
 
         let fake = Scripted::with_tools(&[]);
