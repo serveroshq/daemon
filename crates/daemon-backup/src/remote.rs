@@ -1,3 +1,5 @@
+mod multipart;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -396,25 +398,41 @@ pub async fn upload(
         return Err(Failure::new("upload", format!("{} is not a configured storage endpoint; the daemon only talks to the panel and configured storage", target.host())));
     }
 
+    let client = Client::new(Trust::WebPki, "serverosd-backup")
+        .with_timeout(Duration::from_secs(600))
+        .with_max_body(256 * 1024);
+    upload_with_client(target, key, file, &client).await
+}
+
+async fn upload_with_client(
+    target: &S3Target,
+    key: &str,
+    file: &Path,
+    client: &Client,
+) -> Result<String, Failure> {
+    let metadata = tokio::fs::metadata(file)
+        .await
+        .map_err(|e| Failure::new("upload", format!("{}: {e}", file.display())))?;
+    if metadata.len() >= multipart::THRESHOLD {
+        multipart::upload(target, key, file, metadata, client)
+            .await
+            .map_err(|e| Failure::new("upload", e))?;
+        return Ok(target.url(key));
+    }
+
     // Hashed and then sent straight from disk: holding the archive in
     // memory once pushed the daemon past its ceiling on bigger backups,
     // and it restarted mid-job.
     let (_, body_hash) = crate::sha256_file(file)
         .await
         .map_err(|e| Failure::new("upload", format!("{}: {e}", file.display())))?;
-    let timestamp = time::OffsetDateTime::now_utc()
-        .format(&time::macros::format_description!(
-            "[year][month][day]T[hour][minute][second]Z"
-        ))
-        .map_err(|e| Failure::new("upload", e.to_string()))?;
+    let timestamp = now_stamp().map_err(|e| Failure::new("upload", e))?;
     let headers = sign_put(target, key, &body_hash, &timestamp);
     let header_refs: Vec<(&str, &str)> = headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    let client = Client::new(Trust::WebPki, "serverosd-backup")
-        .with_timeout(std::time::Duration::from_secs(600));
     let response = client
         .put_file(&target.url(key), &header_refs, file)
         .await
@@ -423,15 +441,10 @@ pub async fn upload(
     if (200..300).contains(&response.status) {
         Ok(target.url(key))
     } else {
-        Err(Failure::new(
-            "upload",
-            format!(
-                "storage answered HTTP {}: {}",
-                response.status,
-                response.text().chars().take(300).collect::<String>()
-            ),
+        Err(
+            Failure::new("upload", storage_error(response.status, &response.text()))
+                .with_next_step("Check the bucket name, region, and credentials in the panel."),
         )
-        .with_next_step("Check the bucket name, region, and credentials in the panel."))
     }
 }
 
