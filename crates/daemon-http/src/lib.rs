@@ -49,6 +49,10 @@ pub struct Response {
     /// The `Date` header as the server sent it: the server's clock when it
     /// answered.
     pub date: Option<String>,
+    /// The opaque entity tag, including any quotation marks.
+    pub etag: Option<String>,
+    /// On HEAD this is the object size, even though there is no body.
+    pub content_length: Option<u64>,
 }
 
 impl Response {
@@ -108,6 +112,7 @@ impl Trust {
     }
 }
 
+#[derive(Clone)]
 pub struct Client {
     trust: Trust,
     timeout: Duration,
@@ -139,7 +144,7 @@ impl Client {
         self.request("GET", url, &[], None).await
     }
 
-    /// A request with headers and no body: a signed GET or DELETE.
+    /// A request with headers and no body: a signed GET, HEAD or DELETE.
     pub async fn send(
         &self,
         method: &str,
@@ -208,9 +213,20 @@ impl Client {
         headers: &[(&str, &str)],
         path: &Path,
     ) -> Result<Response, HttpError> {
-        let file = tokio::fs::File::open(path).await?;
+        let mut file = tokio::fs::File::open(path).await?;
         let len = file.metadata().await?.len();
 
+        self.put_file_part(url, headers, &mut file, len).await
+    }
+
+    /// Stream exactly `len` bytes starting at the current file position.
+    pub async fn put_file_part(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        file: &mut tokio::fs::File,
+        len: u64,
+    ) -> Result<Response, HttpError> {
         self.request("PUT", url, headers, Some(Body::File(file, len)))
             .await
     }
@@ -319,10 +335,18 @@ impl Client {
                 };
 
                 if n == 0 {
+                    if raw.is_empty() {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                    }
                     break;
                 }
 
                 raw.extend_from_slice(&chunk[..n]);
+                // HEAD has no body. Its advertised length is for GET, so
+                // don't wait for those bytes or a TLS close_notify.
+                if method == "HEAD" && raw.ends_with(b"\r\n\r\n") {
+                    break;
+                }
 
                 // Headers and chunk framing get room on the wire; the body
                 // itself is held to `max_body` once that is taken off.
@@ -356,7 +380,7 @@ const FILE_CHUNK: usize = 256 * 1024;
 enum Body<'a> {
     Bytes(&'a [u8]),
     /// An open file and how many bytes of it to send.
-    File(tokio::fs::File, u64),
+    File(&'a mut tokio::fs::File, u64),
 }
 
 impl Body<'_> {
@@ -481,6 +505,8 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
     let mut chunked = false;
     let mut content_type = None;
     let mut date = None;
+    let mut etag = None;
+    let mut content_length = None;
 
     for header in parsed.headers.iter() {
         let name = header.name.to_ascii_lowercase();
@@ -490,6 +516,8 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
             "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => chunked = true,
             "content-type" => content_type = Some(value),
             "date" => date = Some(value),
+            "etag" => etag = Some(value),
+            "content-length" => content_length = value.parse().ok(),
             _ => {}
         }
     }
@@ -506,6 +534,8 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
         body,
         content_type,
         date,
+        etag,
+        content_length,
     })
 }
 
@@ -595,6 +625,13 @@ mod tests {
         assert_eq!(response.body, b"{}");
         assert_eq!(response.content_type.as_deref(), Some("application/json"));
         assert_eq!(response.date, None);
+    }
+
+    #[test]
+    fn keeps_quoted_part_etags() {
+        let raw = b"HTTP/1.1 200 OK\r\neTaG: \"abc-123\"\r\n\r\n";
+        let response = parse_response(raw, "example").unwrap();
+        assert_eq!(response.etag.as_deref(), Some("\"abc-123\""));
     }
 
     #[test]
