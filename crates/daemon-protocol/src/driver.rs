@@ -193,6 +193,17 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_job_that_opens_a_terminal() {
+        let env = command_envelope(serde_json::json!({
+            "type": "open_terminal",
+            "user": "root",
+            "session": "018f0000-0000-7000-8000-000000000000"
+        }));
+
+        assert!(negotiate(1).unwrap().decode(&env).is_err());
+    }
+
+    #[test]
     fn refuses_an_envelope_from_another_major() {
         let mut env = command_envelope(serde_json::json!({"type": "discover"}));
         env.v = 2;

@@ -124,7 +124,6 @@ pub fn checks_for(op: &Operation) -> Vec<Check> {
         }
         Operation::Machine(MachineOp::ManageSshKeys { .. }) => checks.push(Check::ManagedUser),
         Operation::Data(DataOp::RemoveUploaded { .. }) => checks.push(Check::OwnUpload),
-        Operation::Data(DataOp::OpenTerminal { .. }) => checks.push(Check::ReadOnlyMode),
         _ => {}
     }
 

@@ -1213,10 +1213,6 @@ pub enum Job {
     Unadopt {
         service: String,
     },
-    OpenTerminal {
-        user: String,
-        session: Uuid,
-    },
     TailLogs {
         source: String,
         session: Uuid,
@@ -2190,6 +2186,9 @@ pub struct StreamFrame {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamKind {
+    /// The three Pty kinds were a browser terminal's. The daemon opens no
+    /// terminal any more and ignores them; they stay because the gateway
+    /// still sends one when a browser lets go of a log tail.
     PtyInput,
     PtyOutput,
     PtyResize,

@@ -19,7 +19,7 @@ use daemon_protocol::driver::Outbound;
 use daemon_protocol::{Event, MachineFacts, PanelMode, StreamFrame};
 use daemon_selfupdate::{Candidate, RollbackGuard};
 use daemon_state::State;
-use daemon_streams::{LogTail, Sessions};
+use daemon_streams::LogTail;
 use daemon_supervisor::Supervisor;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -43,7 +43,6 @@ pub struct App {
     pub broker: Arc<Broker>,
     pub identity: Identity,
     pub importer: Importer,
-    pub sessions: Sessions,
     pub tails: Mutex<HashMap<Uuid, LogTail>>,
     pub deployer: Deployer,
     pub snapshotter: Snapshotter,
@@ -143,10 +142,6 @@ impl App {
                 daemon_backup::DEFAULT_RETENTION,
             ),
             destination_passes: Default::default(),
-            sessions: Sessions::new(
-                std::time::Duration::from_secs(limits.terminal_idle_timeout_secs),
-                false,
-            ),
             tails: Mutex::new(HashMap::new()),
             files: RwLock::new(files),
             supervisor: Supervisor::new(),

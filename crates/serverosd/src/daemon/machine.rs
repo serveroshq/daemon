@@ -353,7 +353,7 @@ pub fn ssh_key(user: &str, action: KeyAction, public_key: &str) -> Result<usize,
         ));
     }
 
-    let (uid, gid, home, _) = daemon_streams::pty::lookup(user)
+    let (uid, gid, home, _) = daemon_streams::passwd::lookup(user)
         .ok_or_else(|| Failure::new("ssh", format!("user {user} does not exist")))?;
 
     ssh_key_in(Path::new(&home), uid, gid, action, public_key)

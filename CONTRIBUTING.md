@@ -13,9 +13,9 @@ Thanks for wanting to help. `serverosd` runs as root on servers people care abou
 
 These are tests, not just promises, and pull requests that weaken them won't be merged:
 
-- Everything it can do is a fixed, reviewed list in `crates/daemon-capability`. It is not a remote shell.
+- Everything it can do is a fixed, reviewed list in `crates/daemon-capability`. It is not a remote shell, and it has no job that opens one.
 - Every privileged action is written to `/var/log/serveros/actions.log` in plain English before it happens.
-- It never reads `/etc/shadow` or SSH private keys, never leaves permitted directories, and never connects anywhere but the panel and configured storage.
+- It never reads `/etc/shadow` or SSH private keys it didn't make, and never browses outside permitted directories. New network destinations need an issue first: today it connects to the panel, configured storage, wherever an app's code and images come from, and Sentry for crash reports.
 - Secrets never end up in logs, job output, error reports or state.
 
 ## Building and testing

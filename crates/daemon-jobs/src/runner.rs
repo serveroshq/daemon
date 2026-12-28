@@ -436,7 +436,6 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::DatabaseQuery { .. } => "database_query",
         Job::ServiceRemove { .. } => "service_remove",
         Job::ServiceRepair { .. } => "service_repair",
-        Job::OpenTerminal { .. } => "open_terminal",
         Job::TailLogs { .. } => "tail_logs",
         Job::DeployKey { .. } => "deploy_key",
         Job::ResolveRef { .. } => "resolve_ref",

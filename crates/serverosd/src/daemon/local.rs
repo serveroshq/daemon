@@ -66,7 +66,6 @@ fn status(app: &App) -> String {
         "running_jobs": app.running_jobs(),
         "outbox": app.state.outbox_len().unwrap_or(0),
         "managed_services": daemon_services::Registry::new(&app.state).all().map(|m| m.len()).unwrap_or(0),
-        "terminal_sessions": app.sessions.count(),
         "rss_bytes": daemon_supervisor::own_rss().unwrap_or(0),
         "on_trial": app.on_trial.as_ref().map(|(from, to)| format!("{from} → {to}")),
         "workers": app.supervisor.worker_health().iter().map(|(k, v)| (k.to_string(), format!("{v:?}").to_lowercase())).collect::<std::collections::BTreeMap<_, _>>(),

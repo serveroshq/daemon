@@ -876,7 +876,7 @@ async fn harden(keys: Option<ReceiverKeys>) -> Result<(), Failure> {
         &["--shell", no_login(), "-p", "*", RECEIVER_USER],
     )
     .await?;
-    let (uid, gid, _, _) = daemon_streams::pty::lookup(RECEIVER_USER)
+    let (uid, gid, _, _) = daemon_streams::passwd::lookup(RECEIVER_USER)
         .ok_or_else(|| Failure::new("receiver", format!("user {RECEIVER_USER} is missing")))?;
 
     let home = Path::new(RECEIVER_HOME);

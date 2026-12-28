@@ -254,7 +254,8 @@ async fn pump(app: &Arc<App>, link: &mut Link, outbound: &mut mpsc::Receiver<Out
 async fn dispatch(app: &Arc<App>, inbound: Inbound) {
     match inbound {
         Inbound::Command { id, command } => app.runner().submit(id, command).await,
-        Inbound::Stream(frame) => app.sessions.handle_frame(&frame).await,
+        // Only a browser terminal had anything to send; there are none.
+        Inbound::Stream(_) => {}
         Inbound::HelloAck(_) | Inbound::Gap { .. } => {}
         Inbound::Control { control, .. } => match control {
             Control::CancelJob { job_id } => {

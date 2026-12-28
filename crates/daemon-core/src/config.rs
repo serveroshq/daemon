@@ -317,6 +317,9 @@ pub struct LimitsConfig {
     pub build_cpu_percent: u32,
     pub build_memory_mb: u64,
     pub job_timeout_secs: u64,
+    /// Does nothing: the daemon opens no terminals. Still read, because
+    /// unknown settings are refused, and a server that has this one in its
+    /// daemon.toml couldn't start the daemon after an update.
     pub terminal_idle_timeout_secs: u64,
 }
 
@@ -479,6 +482,20 @@ mod tests {
         config.save(&path).unwrap();
 
         assert_eq!(Config::load(&path).unwrap(), config);
+    }
+
+    /// Every daemon.toml written so far has it, and unknown settings are refused.
+    #[test]
+    fn still_loads_the_old_terminal_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+        Config::new("api.serveros.com", "mch_123")
+            .save(&path)
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("terminal_idle_timeout_secs"));
+
+        assert!(Config::load(&path).is_ok());
     }
 
     #[test]

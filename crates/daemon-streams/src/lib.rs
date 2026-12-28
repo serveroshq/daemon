@@ -1,9 +1,7 @@
 pub mod logs;
-pub mod pty;
-pub mod session;
+pub mod passwd;
 
 pub use logs::LogTail;
-pub use session::{Sessions, TerminalSession};
 
 use daemon_protocol::{StreamFrame, StreamKind};
 use uuid::Uuid;

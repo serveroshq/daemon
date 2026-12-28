@@ -29,8 +29,10 @@ driving systemd and Docker need root. It is not a remote shell: everything
 it can do is a fixed, reviewed list in `crates/daemon-capability`, every
 privileged action is written to `/var/log/serveros/actions.log` in plain
 English before it happens, and the things it will never do (read
-`/etc/shadow`, read SSH private keys, leave permitted directories, phone
-anywhere but the panel and configured storage) are tests, not prose.
+`/etc/shadow`, read SSH private keys it didn't make, browse outside permitted
+directories, open a shell) are tests, not prose. It connects to the panel, to
+the storage you configure, to wherever your code and images come from, and to
+Sentry for crash reports, which a policy or `SERVEROS_ERROR_REPORTS=0` turns off.
 
 ## Install
 
@@ -80,7 +82,7 @@ the Docker socket.
 | `daemon-services` | The adoption ledger and the systemd and Docker adapters |
 | `daemon-jobs` | Durable, idempotent jobs with timeouts and streamed output |
 | `daemon-files` | Symlink-safe file operations inside permitted roots |
-| `daemon-streams` | Log tails and PTY sessions |
+| `daemon-streams` | Log tails |
 | `daemon-deploy` | Fetch by commit, build, health, Caddy swap, rollback |
 | `daemon-backup` | Native dumps and tar, retention, pre-restore snapshots, S3 |
 | `daemon-supervisor` | Self-health and the resource budget |
@@ -116,8 +118,8 @@ the certificate serial, asks the panel (`POST /api/gateway/hello`) which
 machine that is, and then relays: daemon envelopes are batched to
 `/api/gateway/machines/{uid}/ingest`, and the panel pushes commands
 through the gateway's loopback API (`POST /machines/{uid}/commands`).
-Browser terminals and log tails attach to `/streams/{session}` with a
-ticket the panel signed, so PTY bytes never pass through PHP.
+Log tails attach to `/streams/{session}` with a
+ticket the panel signed, so log lines never pass through PHP.
 
 ```
 php artisan daemon:ca init                      # once, in the panel

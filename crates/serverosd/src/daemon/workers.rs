@@ -60,31 +60,16 @@ pub fn forward_streams(app: Arc<App>) {
 }
 
 async fn close_stream(app: &App, frame: &StreamFrame) {
-    match frame.kind {
-        StreamKind::PtyOutput => {
-            if let Some(session) = app.sessions.take(frame.session) {
-                let actor = daemon_audit::Actor::user(&session.actor);
-                let _ = app.audit.record(daemon_audit::Entry {
-                    actor: &actor,
-                    action: "terminal.close",
-                    target: &session.user,
-                    outcome: daemon_audit::Outcome::Ok,
-                    duration: Some(session.duration()),
-                    note: Some(&format!("session {}", session.id)),
-                });
-            }
-        }
-        StreamKind::LogLine => {
-            let tail = app
-                .tails
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&frame.session);
-            if let Some(tail) = tail {
-                tail.stop().await;
-            }
-        }
-        _ => {}
+    if frame.kind != StreamKind::LogLine {
+        return;
+    }
+    let tail = app
+        .tails
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&frame.session);
+    if let Some(tail) = tail {
+        tail.stop().await;
     }
 }
 

@@ -2387,20 +2387,6 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(json!({"removed": result?}))
         }
 
-        Job::OpenTerminal { user, session } => {
-            let grant = authorize(Operation::Data(DataOp::OpenTerminal { user: user.clone() }))?;
-            let result = app
-                .sessions
-                .open(session, &user, &actor.name, app.stream_sender())
-                .map_err(|e| Failure::new("terminal", e.to_string()));
-            grant.finish(
-                &result.as_ref().map(|_| ()),
-                Some(&format!("session {session}")),
-            );
-            let opened = result?;
-            Ok(json!({"session": session, "user": opened.user, "recording": opened.recording}))
-        }
-
         Job::TailLogs { source, session } => {
             let parsed = Source::parse(&source).ok_or_else(|| {
                 Failure::new(

@@ -190,9 +190,6 @@ pub enum DataOp {
     Chown {
         path: PathBuf,
     },
-    OpenTerminal {
-        user: String,
-    },
 }
 
 impl Operation {
@@ -271,7 +268,6 @@ impl Operation {
                 DataOp::DeleteFile { .. } => "file.delete",
                 DataOp::Chmod { .. } => "file.chmod",
                 DataOp::Chown { .. } => "file.chown",
-                DataOp::OpenTerminal { .. } => "terminal.open",
             },
         }
     }
@@ -360,7 +356,6 @@ impl Operation {
                 | DataOp::DeleteFile { path }
                 | DataOp::Chmod { path }
                 | DataOp::Chown { path } => path.display().to_string(),
-                DataOp::OpenTerminal { user } => user.clone(),
             },
         }
     }
