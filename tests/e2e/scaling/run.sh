@@ -74,26 +74,28 @@ log_has() { printf '%s' "$1" | jq -r '.log[]' | grep -F -- "$2" >/dev/null || { 
 running_copies() { msh "docker ps --filter label=com.serveros.app=$1 --format '{{.Names}}' | grep -cE -- '-[0-9a-f]{12}-c[0-9]+\$'"; }
 copies_are() { local got; got=$(running_copies "$1"); [ "$got" = "$2" ] || { echo "$got copies of $1 run, wanted $2"; m docker ps -a; return 1; }; }
 site_has() { m grep -F -- "$1" /etc/caddy/serveros.d/web.caddy || { m cat /etc/caddy/serveros.d/web.caddy; return 1; }; }
-serves() { # text
+serves() { # text [path]
     local body
-    body=$(m curl -fsS --max-time 5 -H "Host: $DOMAIN" http://127.0.0.1/ 2>&1) && printf '%s' "$body" | grep -qF -- "$1" || { echo "the site answered: $body"; return 1; }
+    body=$(m curl -fsS --max-time 5 -H "Host: $DOMAIN" "http://127.0.0.1${2:-/}" 2>&1) && printf '%s' "$body" | grep -qF -- "$1" || { echo "the site answered: $body"; return 1; }
 }
 
 health='{"path":"/up","expected_status":200,"timeout_secs":5,"retries":10,"interval_secs":1}'
 
+# A default of its own: macOS's bash keeps the backslash in ${3:-{\}}.
+nothing='{}'
 deploy_json() { # service commit extra-json
-    jq -cn --arg s "$1" --arg r "file:///srv/fixtures/web" --arg c "$2" --arg d "$DOMAIN" --argjson h "$health" --argjson x "${3:-{\}}" \
+    jq -cn --arg s "$1" --arg r "file:///srv/fixtures/web" --arg c "$2" --arg d "$DOMAIN" --argjson h "$health" --argjson x "${3:-$nothing}" \
         '{type:"deploy",service:$s,repo:$r,commit:$c,port:8000,health:$h,domains:[$d],https:false,
           build:{method:"dockerfile"},snapshot_before:false} + $x'
 }
 scale_json() { jq -cn --arg s "$1" --argjson n "$2" '{type:"scale",service:$s,replicas:$n,drain_secs:5}'; }
 
 # Load on the site from inside the machine until stop_load.
-start_load() { # name
+start_load() { # name [path]
     LOAD=$1
     rm -f "$OUT/load-$LOAD.json"
     m rm -f /tmp/stop-load /tmp/load-$LOAD.json
-    docker exec -d $M python3 /usr/local/bin/load.py $DOMAIN /tmp/load-$LOAD.json /tmp/stop-load 16
+    docker exec -d $M python3 /usr/local/bin/load.py $DOMAIN /tmp/load-$LOAD.json /tmp/stop-load 16 "${2:-/}"
     sleep 3
 }
 stop_load() {
@@ -155,6 +157,8 @@ for _ in $(seq 60); do m docker info >/dev/null 2>&1 && break; sleep 1; done
 
 say "== making the fixture repository: two commits, version one and two"
 docker cp $HERE/fixtures $M:/srv/fixtures >/dev/null || exit 1
+# Copied with whoever has them here as their owner, which git refuses.
+m chown -R root:root /srv/fixtures
 msh "cd /srv/fixtures/web && git init -q -b main && git add -A \
     && git -c user.name=e2e -c user.email=e2e@example.com commit -qm one && git rev-parse HEAD" >"$OUT/commit-one" || exit 1
 msh "cd /srv/fixtures/web && echo two >version && git -c user.name=e2e -c user.email=e2e@example.com commit -qam two && git rev-parse HEAD" >"$OUT/commit-two" || exit 1
@@ -264,7 +268,7 @@ check "an app with a volume deploys" succeeded "$answer"
 answer=$(job "$(scale_json data 2)")
 check "its scale is refused" failed "$answer"
 check "saying copies would share its data" json_has "$answer" .error.message "copies of it would share it"
-check "it still runs as one" sh -c "[ \"\$(docker exec $M docker ps --filter label=com.serveros.app=data --format '{{.Names}}' | wc -l)\" = 1 ]"
+check "it still runs as one" sh -c "[ \"\$(docker exec $M docker ps --filter label=com.serveros.app=data --format '{{.Names}}' | wc -l)\" -eq 1 ]"
 answer=$(job "$(deploy_json nocheck "$ONE" '{"health":null,"domains":["nocheck.test"]}')")
 check "an app with no health check deploys" succeeded "$answer"
 answer=$(job "$(scale_json nocheck 2)")
@@ -349,6 +353,55 @@ stop_load restart
 check "no request failed while the daemon restarted" no_failed_requests restart
 check "requests reached all 3 copies" answered_by_at_least restart 3
 
+# The second app has no domain of its own: only the path on the first one's.
+paths_json() { # app
+    jq -cn --arg a "$1" '{type:"site_options",service:"web",options:{maintenance:false,www_redirect:false,paths:[{path:"/wiki",app:$a,strip:true}]}}'
+}
+no_domain='{"domains":[]}'
+scenario 11 "a path on the app's domain goes to another app, and follows its deploys under load"
+answer=$(job "$(paths_json wiki)")
+check "a path can't go to an app that isn't here" failed "$answer"
+check "saying so" json_has "$answer" .error.message "isn't live on this machine"
+answer=$(job "$(paths_json web)")
+check "or to the site's own app" failed "$answer"
+answer=$(job "$(deploy_json wiki "$ONE" "$no_domain")")
+check "the second app deploys with no domain" succeeded "$answer"
+before=$(printf '%s' "$answer" | jq -r .result.port)
+answer=$(job "$(paths_json wiki)")
+check "its path is set" succeeded "$answer"
+check "Caddy sends the path to its port" site_has "reverse_proxy 127.0.0.1:$before"
+start_load path /wiki/page
+answer=$(job "$(deploy_json wiki "$TWO" "$no_domain")")
+check "it deploys again" succeeded "$answer"
+after=$(printf '%s' "$answer" | jq -r .result.port)
+check "on another port" test "$after" != "$before"
+check "and the path follows it" site_has "reverse_proxy 127.0.0.1:$after"
+check "version two serves the path" serves "two " /wiki
+check "the first app still serves the rest" serves "one "
+check "and what only starts the same" serves "one " /wikipedia
+answer=$(job "$(jq -cn '{type:"rollback",service:"wiki"}')")
+check "it rolls back" succeeded "$answer"
+check "and the path follows that too" site_has "reverse_proxy 127.0.0.1:$before"
+check "version one serves the path" serves "one " /wiki/
+sleep 3
+stop_load path
+check "no request to the path failed" no_failed_requests path
+check "both versions answered" jq -e '.versions.one > 0 and .versions.two > 0' "$OUT/load-path.json"
+
+scenario 12 "a failed deploy leaves the path where it was, and the first app's deploy keeps it"
+start_load failpath /wiki
+answer=$(job "$(deploy_json wiki "$TWO" '{"domains":[],"health":{"path":"/up","expected_status":418,"timeout_secs":2,"retries":2,"interval_secs":1}}')")
+check "a deploy that fails its check fails" failed "$answer"
+check "the path still goes to the live release" site_has "reverse_proxy 127.0.0.1:$before"
+answer=$(job "$(deploy_json web "$TWO")")
+check "the first app deploys" succeeded "$answer"
+check "its site keeps the path" site_has "uri strip_prefix /wiki"
+check "version two serves the domain" serves "two "
+check "version one still serves the path" serves "one " /wiki
+sleep 2
+stop_load failpath
+check "no request to the path failed" no_failed_requests failpath
+
 m cat /var/log/harness.out >"$OUT/harness.out" 2>&1
 m cat /var/log/caddy.log >"$OUT/caddy.log" 2>&1
 cleanup
@@ -358,7 +411,7 @@ cleanup
 say ""
 say "======== results"
 failed_any=0
-for s in 1 2 3 4 5 6 6b 6c 7 8 8a 8b 9 10; do
+for s in 1 2 3 4 5 6 6b 6c 7 8 8a 8b 9 10 11 12; do
     if grep -q "^$s|FAIL|" "$RESULTS"; then
         printf '  scenario %-3s FAIL\n' "$s"; failed_any=1
     elif grep -q "^$s|PASS|" "$RESULTS"; then

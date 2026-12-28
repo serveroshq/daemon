@@ -1464,6 +1464,30 @@ pub struct SiteOptions {
     /// Paths sent somewhere else, checked before the app sees them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirects: Vec<PathRedirect>,
+    /// Paths on the site's domains that other apps on this machine answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<PathRoute>,
+}
+
+/// One path on a site that goes to another app: `/docs` and everything
+/// under `/docs/`, but not `/docs-old`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PathRoute {
+    /// Like `/docs`, with no slash at the end.
+    pub path: String,
+    /// The app that answers it, by the name it was deployed as.
+    pub app: String,
+    /// Takes the path off before the app sees the request, so `/docs/start`
+    /// arrives as `/start`. The app is told what was taken off in
+    /// X-Forwarded-Prefix.
+    #[serde(default)]
+    pub strip: bool,
+    /// The local port the app's live release answers on. The daemon fills
+    /// this in and keeps it right through the app's deploys; what the panel
+    /// sends is ignored. None once the app has nothing live: the path is
+    /// then left out of the site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

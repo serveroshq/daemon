@@ -337,6 +337,40 @@ compose.y(a)ml, docker-compose.y(a)ml, .env.example, .env.sample,
 .node-version, .python-version, runtime.txt, .tool-versions, index.html and
 next, vite, nuxt, astro and svelte configs.
 
+## Paths to other apps
+
+A `site_options` job can send paths on an app's domain to other apps on the
+same machine:
+
+```json
+{
+  "type": "site_options",
+  "service": "site",
+  "options": {
+    "maintenance": false,
+    "paths": [{ "path": "/docs", "app": "docs", "strip": true }]
+  }
+}
+```
+
+- `path` takes itself and everything under it: `/docs` and `/docs/setup`, not
+  `/docs-old`. The longest one that fits wins. Up to 20, with no slash at the
+  end.
+- `app` is the service that answers. It needs a live release that listens on a
+  port, and no domain of its own. It gets requests on that release's port, not
+  on its extra copies.
+- `strip` takes the path off before the app sees it, and sends it in
+  `X-Forwarded-Prefix`. The default, false, passes it on as it is.
+
+The daemon keeps the app's port with the path. When the app is deployed or
+rolled back, every site with a path to it is rewritten before the old release
+stops, and put back if the deploy fails. When the app is removed, its paths go
+to the site's own app, and come back when it's deployed again.
+
+Exact redirects are answered first. The site's password covers its paths; its
+maintenance page only stands in for its own app. Sites on an edge machine
+can't have paths.
+
 ## The `docker_install` job
 
 ```json

@@ -84,22 +84,27 @@ pub async fn remove(
                 }
             }
 
+            if let Some(name) = project.strip_prefix("serveros-") {
+                app.deployer.forget_paths(name, progress).await;
+            }
+
             Ok(json!({ "removed": containers.len(), "volumes_deleted": volumes.len() }))
         }
         RunBy::Docker { container } => {
+            let format = format!("{{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
+            let deployed = docker(&["inspect", "--format", &format, container])
+                .await
+                .ok()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty());
             // A release of an app ServerOS deployed keeps its data in the
             // app's named volumes, which `rm -v` leaves: find them first.
-            let app_volumes = if delete_data {
-                let format = format!("{{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
-                match docker(&["inspect", "--format", &format, container]).await {
-                    Ok(app) if !app.trim().is_empty() => {
-                        let label = format!("label={APP_LABEL}={}", app.trim());
-                        docker_lines(&["volume", "ls", "-q", "--filter", &label]).await
-                    }
-                    _ => Vec::new(),
+            let app_volumes = match &deployed {
+                Some(name) if delete_data => {
+                    let label = format!("label={APP_LABEL}={name}");
+                    docker_lines(&["volume", "ls", "-q", "--filter", &label]).await
                 }
-            } else {
-                Vec::new()
+                _ => Vec::new(),
             };
 
             // A scaled app's copies go with its release's container.
@@ -113,6 +118,13 @@ pub async fn remove(
             docker(&args).await?;
             let _ = registry.remove(&service.key);
             progress.line(format!("removed {container}")).await;
+            // Its live release, not one kept for a rollback.
+            if let Some(name) = &deployed {
+                let live = daemon_deploy::releases::ReleaseLedger::new(&app.state).current(name);
+                if live.is_none_or(|r| r.container == *container) {
+                    app.deployer.forget_paths(name, progress).await;
+                }
+            }
             if let Some((app_name, commit, copies)) = copies {
                 for copy in &copies {
                     let _ = docker(&["rm", "-f", copy]).await;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use daemon_core::Paths;
 use daemon_jobs::{Failure, JobContext, Progress};
-use daemon_protocol::{DeploySpec, HealthCheck, ResourceLimits};
+use daemon_protocol::{DeploySpec, HealthCheck, ResourceLimits, SiteOptions};
 use daemon_state::State;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -118,6 +118,8 @@ struct Touched {
     copies: Mutex<Vec<String>>,
     /// The proxy was pointed at the new release.
     proxy: AtomicBool,
+    /// Paths on other apps' sites were pointed at the new release.
+    paths: AtomicBool,
     /// A Compose app's files were swapped for the new ones.
     compose: AtomicBool,
     /// The new release is live and recorded: from here it isn't undone.
@@ -645,6 +647,22 @@ impl Deployer {
             );
         }
 
+        if Touched::get(&touched.paths) {
+            let port = previous.map(|p| p.port).filter(|p| *p > 0);
+            if let Err(e) = self
+                .proxy()
+                .point_paths(service, port, &mut cancel, progress)
+                .await
+            {
+                progress
+                    .line(format!(
+                        "warning: the paths that go to {service} couldn't be pointed back: {}",
+                        e.message
+                    ))
+                    .await;
+            }
+        }
+
         match previous {
             Some(prev) => {
                 let short = &prev.commit[..7.min(prev.commit.len())];
@@ -896,6 +914,103 @@ impl Deployer {
             Ok(()) => ProxyRoute::Attached,
             Err(failure) => Self::leave_proxy(service, port, failure, progress).await,
         }
+    }
+
+    /// Points the paths on other apps' sites that come to this app at its
+    /// new release, before the one they were on stops.
+    async fn point_paths(
+        &self,
+        service: &str,
+        port: u16,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(), Failure> {
+        self.proxy()
+            .point_paths(service, Some(port), cancel, progress)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                Failure::new(
+                    e.phase,
+                    format!(
+                        "a path on another app's domain goes to {service}, and it couldn't be pointed at the new release: {}",
+                        e.message
+                    ),
+                )
+                .with_output(e.output_tail)
+                .with_next_step(e.next_step.unwrap_or_else(|| {
+                    "Check the reverse proxy on the machine, then deploy again.".into()
+                }))
+            })
+    }
+
+    /// Once a release is on record: paths set while it was deploying read
+    /// the release before from the ledger, so they're looked at again.
+    /// Nothing is rewritten when they're right. Never fails what's live.
+    async fn settle_paths(&self, service: &str, progress: &Progress) {
+        let port = ReleaseLedger::new(&self.state)
+            .current(service)
+            .map(|r| r.port)
+            .filter(|p| *p > 0);
+        let (_tx, mut cancel) = never();
+        if let Err(e) = self
+            .proxy()
+            .point_paths(service, port, &mut cancel, progress)
+            .await
+        {
+            progress
+                .line(format!(
+                    "warning: the paths that go to {service} couldn't be pointed at it: {}",
+                    e.message
+                ))
+                .await;
+        }
+    }
+
+    /// An app that's gone from the machine: the paths other sites sent to
+    /// it go back to those sites' own apps, rather than to a port another
+    /// app could be given.
+    pub async fn forget_paths(&self, service: &str, progress: &Progress) {
+        let (_tx, mut cancel) = never();
+        if let Err(e) = self
+            .proxy()
+            .point_paths(service, None, &mut cancel, progress)
+            .await
+        {
+            progress
+                .line(format!(
+                    "warning: the paths that went to {service} couldn't be taken off: {}",
+                    e.message
+                ))
+                .await;
+        }
+    }
+
+    /// Sets an app's site switches, with each path sent to where the app
+    /// that answers it is live now.
+    pub async fn set_site_options(
+        &self,
+        service: &str,
+        options: &SiteOptions,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<serde_json::Value, Failure> {
+        crate::site_options::validate(options)?;
+        let ledger = ReleaseLedger::new(&self.state);
+        let mut options = options.clone();
+        let stored = self.proxy().stored_options(service);
+        fill_in_ports(&mut options, &stored, |app| {
+            ledger.current(app).map(|r| r.port).filter(|p| *p > 0)
+        })?;
+        let result = self
+            .proxy()
+            .set_site_options(service, &options, cancel, progress)
+            .await?;
+        // One of them may have been deployed in the meantime.
+        for route in &options.paths {
+            self.settle_paths(&route.app, progress).await;
+        }
+        Ok(result)
     }
 
     /// Once a release with no domains is live: the app's own site comes off
@@ -1442,6 +1557,13 @@ impl Deployer {
         // stays up on its own port.
         let detached = proxy_route.as_ref().is_some_and(ProxyRoute::left_alone)
             && previous.is_some_and(|prev| prev.port != host_port);
+        // Other apps' sites with a path that comes here: the release before
+        // is about to stop, so they have to be on this one first.
+        if !detached && self.proxy().has_paths_to(service) {
+            Touched::set(&touched.paths);
+            self.point_paths(service, host_port, cancel, progress)
+                .await?;
+        }
         let evicted = if detached {
             progress
                 .line(format!(
@@ -1490,6 +1612,7 @@ impl Deployer {
         };
         if !detached {
             *touched.live.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
+            self.settle_paths(service, progress).await;
         }
 
         if let Some(command) = spec
@@ -1740,6 +1863,7 @@ impl Deployer {
             build_method: Some("compose".into()),
         };
         *touched.live.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
+        self.settle_paths(service, progress).await;
         Ok(result)
     }
 
@@ -1982,6 +2106,33 @@ impl Deployer {
             }
         }
 
+        // Paths on other apps' sites that come here, before the release they
+        // go to stops.
+        if proxy.has_paths_to(service) {
+            if let Err(failure) = self
+                .point_paths(service, release.port, &mut cancel, progress)
+                .await
+            {
+                let (_tx, mut never) = never();
+                if current.is_some() && proxied {
+                    let _ = self
+                        .point_proxy_back(service, domains, current.as_ref(), &mut never, progress)
+                        .await;
+                }
+                for copy in &copies {
+                    container::remove(&copy.container, progress).await;
+                }
+                let _ = container::stop(
+                    &release.container,
+                    Duration::from_secs(60),
+                    &mut never,
+                    progress,
+                )
+                .await;
+                return Err(failure);
+            }
+        }
+
         if let Err(e) = ledger.promote(service, release.clone(), RETAINED_RELEASES) {
             // The ledger still has the live release: the proxy goes back
             // to it, and what this started goes.
@@ -1994,6 +2145,7 @@ impl Deployer {
                     .point_proxy_back(service, domains, current.as_ref(), &mut never, progress)
                     .await;
             }
+            self.settle_paths(service, progress).await;
             for copy in &copies {
                 container::remove(&copy.container, progress).await;
             }
@@ -2006,6 +2158,7 @@ impl Deployer {
             .await;
             return Err(Failure::new("record", e.to_string()));
         }
+        self.settle_paths(service, progress).await;
         let site_note = if domains.is_empty() {
             self.take_site_off(service, progress).await
         } else {
@@ -2481,9 +2634,67 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// The port each path goes to: the one its app's live release listens on. A
+/// path to an app with none is refused, unless the site had it already: that
+/// app has gone since, and the site's other switches still have to change.
+fn fill_in_ports(
+    options: &mut SiteOptions,
+    stored: &SiteOptions,
+    port_of: impl Fn(&str) -> Option<u16>,
+) -> Result<(), Failure> {
+    for route in &mut options.paths {
+        route.port = port_of(&route.app);
+        let kept = stored
+            .paths
+            .iter()
+            .any(|s| s.path == route.path && s.app == route.app);
+        if route.port.is_none() && !kept {
+            return Err(Failure::new(
+                "site_options",
+                format!(
+                    "{} can't go to {}: it isn't live on this machine, or doesn't listen on a port",
+                    route.path, route.app
+                ),
+            )
+            .with_next_step(format!("Deploy {} on this machine first.", route.app)));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_needs_a_live_app_unless_the_site_had_it_already() {
+        let to = |app: &str, port| SiteOptions {
+            paths: vec![daemon_protocol::PathRoute {
+                path: "/docs".into(),
+                app: app.into(),
+                strip: false,
+                port,
+            }],
+            ..Default::default()
+        };
+        let live = |app: &str| (app == "docs").then_some(9001);
+
+        // Whatever port came with the job, the live release's is used.
+        let mut options = to("docs", Some(1));
+        fill_in_ports(&mut options, &SiteOptions::default(), live).unwrap();
+        assert_eq!(options.paths[0].port, Some(9001));
+
+        let mut options = to("gone", Some(1));
+        let failure = fill_in_ports(&mut options, &SiteOptions::default(), live).unwrap_err();
+        assert!(failure.message.contains("isn't live on this machine"));
+
+        // Its app was removed after the path was set.
+        let mut options = to("gone", Some(1));
+        fill_in_ports(&mut options, &to("gone", None), live).unwrap();
+        assert_eq!(options.paths[0].port, None);
+        // The same path to another app that isn't there is new.
+        assert!(fill_in_ports(&mut to("other", None), &to("gone", None), live).is_err());
+    }
 
     #[test]
     fn job_files_are_written_inside_the_workspace_only() {

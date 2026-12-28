@@ -6,7 +6,7 @@ use daemon_core::config::ProxyBackend;
 use daemon_jobs::{run_child, Failure, Progress};
 use tokio::sync::watch;
 
-use crate::site_options::{self, SiteOptions, MAINTENANCE_PORT, SITES_DIR};
+use crate::site_options::{self, PathRoute, SiteOptions, MAINTENANCE_PORT, SITES_DIR};
 use crate::traffic::{self, APACHE_LOG_FORMAT, TRAEFIK_LOG, TRAFFIC_LOG_DIR};
 
 pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
@@ -19,6 +19,12 @@ const CADDY_IMPORT_LINE: &str = "import /etc/caddy/serveros.d/*.caddy";
 const PLAIN_HTTP_MARKER: &str = ".plain-http";
 
 const MANAGED_HEADER: &str = "# Managed by ServerOS.";
+
+/// Held while a site is worked out, written and loaded. A site can say
+/// where another app's release is (`SiteOptions::paths`), so a deploy of
+/// that app rewrites it, maybe while its own app is deployed too: whichever
+/// comes second has to read what the first one wrote.
+static SITE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Marks traffic as on for every site here, beside the site switches.
 const TRAFFIC_MARKER: &str = ".traffic";
@@ -409,6 +415,21 @@ impl Switches {
         }
     }
 
+    /// The paths other apps answer, with the port each is on, the longest
+    /// path first so `/docs/api` is asked before `/docs`. One whose app has
+    /// nothing live is left out, and the site's own app gets it. They stay
+    /// up while this app is in maintenance: they're other apps.
+    fn paths(&self) -> Vec<(&PathRoute, u16)> {
+        let mut paths: Vec<(&PathRoute, u16)> = self
+            .options
+            .paths
+            .iter()
+            .filter_map(|r| Some((r, r.port.filter(|&p| p != NO_PORT)?)))
+            .collect();
+        paths.sort_by(|(a, _), (b, _)| (b.path.len(), &a.path).cmp(&(a.path.len(), &b.path)));
+        paths
+    }
+
     /// The alias and the name it redirects to, when there's one.
     fn www(&self) -> Option<(&str, &str)> {
         Some((self.alias.as_deref()?, self.canonical.as_deref()?))
@@ -736,6 +757,46 @@ fn caddy_body(switches: &Switches, upstream_port: u16, forwarded_https: bool) ->
         ));
     }
     out.push_str("\tencode zstd gzip\n");
+    let app = caddy_app(switches, upstream_port, forwarded_https);
+    let paths = switches.paths();
+    if paths.is_empty() {
+        out.push_str(&app);
+        return out;
+    }
+    // Only the first `handle` that matches runs, in this order.
+    for (i, (route, port)) in paths.iter().enumerate() {
+        let path = &route.path;
+        out.push_str(&format!(
+            "\t@serveros_path_{i} path {path} {path}/*\n\thandle @serveros_path_{i} {{\n"
+        ));
+        let mut headers = String::new();
+        if forwarded_https {
+            headers.push_str("\t\t\theader_up X-Forwarded-Proto https\n");
+        }
+        if route.strip {
+            out.push_str(&format!("\t\turi strip_prefix {path}\n"));
+            headers.push_str(&format!("\t\t\theader_up X-Forwarded-Prefix {path}\n"));
+        }
+        if headers.is_empty() {
+            out.push_str(&format!("\t\treverse_proxy 127.0.0.1:{port}\n\t}}\n"));
+        } else {
+            out.push_str(&format!(
+                "\t\treverse_proxy 127.0.0.1:{port} {{\n{headers}\t\t}}\n\t}}\n"
+            ));
+        }
+    }
+    out.push_str("\thandle {\n");
+    for line in app.lines() {
+        out.push_str(&format!("\t{line}\n"));
+    }
+    out.push_str("\t}\n");
+    out
+}
+
+/// The part of a Caddy site that sends requests to the app, its copies or
+/// the maintenance page.
+fn caddy_app(switches: &Switches, upstream_port: u16, forwarded_https: bool) -> String {
+    let mut out = String::new();
     if switches.shared() {
         // Copies: each request goes to the next one in turn. One that
         // can't be reached within two seconds (stopping, crashed, or on a
@@ -961,18 +1022,41 @@ fn nginx_locations(switches: &Switches, upstream_port: u16, proto: &str, scheme:
             r.to
         ));
     }
-    out.push_str("    location / {\n");
+    let mut before = String::new();
     if let Some((alias, canonical)) = switches.www() {
-        out.push_str(&format!(
+        before.push_str(&format!(
             "        if ($host = {alias}) {{\n            return 301 {scheme}://{canonical}$request_uri;\n        }}\n"
         ));
     }
     if let Some(file) = &switches.auth_file {
-        out.push_str(&format!(
+        before.push_str(&format!(
             "        auth_basic \"Restricted\";\n        auth_basic_user_file {};\n",
             file.display()
         ));
     }
+    // A path another app answers is two locations, itself and everything
+    // under it, so `/docs-old` isn't taken for `/docs`. With a slash after
+    // the port nginx puts that in place of what the location matched.
+    for (route, port) in switches.paths() {
+        let path = &route.path;
+        let mut pass = nginx_proxy_to(
+            &format!("127.0.0.1:{port}{}", if route.strip { "/" } else { "" }),
+            proto,
+        );
+        if route.strip {
+            pass.push_str(&format!(
+                "        proxy_set_header X-Forwarded-Prefix {path};\n"
+            ));
+        }
+        // nginx takes one location for an exact path: a redirect set on
+        // this one is it.
+        if !switches.options.redirects.iter().any(|r| r.from == *path) {
+            out.push_str(&format!("    location = {path} {{\n{before}{pass}    }}\n"));
+        }
+        out.push_str(&format!("    location {path}/ {{\n{before}{pass}    }}\n"));
+    }
+    out.push_str("    location / {\n");
+    out.push_str(&before);
     out.push_str(&nginx_pass(switches, upstream_port, proto));
     out.push_str("    }\n");
     out
@@ -1087,14 +1171,59 @@ fn apache_balancer(switches: &Switches, upstream_port: u16, proto: &str) -> Stri
         .map(|a| format!("        BalancerMember \"http://{a}\" retry=30 connectiontimeout=2 upgrade=websocket\n"))
         .collect();
     let name = &switches.upstream;
+    let paths = apache_paths(switches);
     format!(
-        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n    <Proxy \"balancer://{name}\">\n{members}        ProxySet lbmethod=byrequests\n    </Proxy>\n    ProxyPass / balancer://{name}/\n    ProxyPassReverse / balancer://{name}/\n"
+        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n{paths}    <Proxy \"balancer://{name}\">\n{members}        ProxySet lbmethod=byrequests\n    </Proxy>\n    ProxyPass / balancer://{name}/\n    ProxyPassReverse / balancer://{name}/\n"
     )
 }
 
-fn apache_proxy(upstream_port: u16, proto: &str) -> String {
+/// The paths other apps answer, before the line that sends the rest to the
+/// site's own app: Apache takes the first ProxyPass that matches. Taking a
+/// path off needs a line for the path itself, whose empty group keeps
+/// Apache from adding the path back on.
+fn apache_paths(switches: &Switches) -> String {
+    let paths = switches.paths();
+    let mut out = String::new();
+    // Every Location a request is under applies, the last one written last:
+    // shorter paths go first, and one inside a path that's taken off, but
+    // not taken off itself, clears what that one set.
+    for (route, _) in paths.iter().rev() {
+        let path = &route.path;
+        let header = if route.strip {
+            format!("RequestHeader set X-Forwarded-Prefix \"{path}\"")
+        } else if paths
+            .iter()
+            .any(|(r, _)| r.strip && path.starts_with(&format!("{}/", r.path)))
+        {
+            "RequestHeader unset X-Forwarded-Prefix".to_string()
+        } else {
+            continue;
+        };
+        out.push_str(&format!(
+            "    <Location \"{path}\">\n        {header}\n    </Location>\n"
+        ));
+    }
+    for (route, port) in &paths {
+        let path = &route.path;
+        let to = format!("http://127.0.0.1:{port}");
+        if route.strip {
+            out.push_str(&format!(
+                "    ProxyPassMatch \"^{}()$\" \"{to}/$1\"\n    ProxyPass \"{path}/\" \"{to}/\" upgrade=websocket\n    ProxyPassReverse \"{path}/\" \"{to}/\"\n",
+                regex_literal(path)
+            ));
+        } else {
+            out.push_str(&format!(
+                "    ProxyPass \"{path}\" \"{to}{path}\" upgrade=websocket\n    ProxyPassReverse \"{path}\" \"{to}{path}\"\n"
+            ));
+        }
+    }
+    out
+}
+
+fn apache_proxy(switches: &Switches, upstream_port: u16, proto: &str) -> String {
+    let paths = apache_paths(switches);
     format!(
-        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n    ProxyPass / http://127.0.0.1:{upstream_port}/ upgrade=websocket\n    ProxyPassReverse / http://127.0.0.1:{upstream_port}/\n"
+        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n{paths}    ProxyPass / http://127.0.0.1:{upstream_port}/ upgrade=websocket\n    ProxyPassReverse / http://127.0.0.1:{upstream_port}/\n"
     )
 }
 
@@ -1162,7 +1291,7 @@ fn apache_body(switches: &Switches, upstream_port: u16, proto: &str, scheme: &st
     if switches.shared() {
         out.push_str(&apache_balancer(switches, upstream_port, proto));
     } else {
-        out.push_str(&apache_proxy(switches.port(upstream_port), proto));
+        out.push_str(&apache_proxy(switches, switches.port(upstream_port), proto));
     }
     out
 }
@@ -1306,6 +1435,64 @@ fn traefik_middleware_line(names: &[String]) -> String {
     )
 }
 
+/// A router for each path another app answers, beside the router for
+/// `names`: the same entry point, middlewares and certificate, with the
+/// path added to its rule. Traefik asks longer rules first, so these come
+/// before the site's own, and a longer path before a shorter one. Named
+/// with underscores, which no app's own router (`serveros-…`) starts with.
+fn traefik_path_routers(
+    stem: &str,
+    suffix: &str,
+    names: &[&String],
+    entry_point: &str,
+    middlewares: &[String],
+    tls: Option<&str>,
+    switches: &Switches,
+) -> String {
+    let mut out = String::new();
+    for (i, (route, _)) in switches.paths().into_iter().enumerate() {
+        let id = traefik_path_id(stem, i);
+        let router = format!("{id}{suffix}");
+        let mut chain = middlewares.to_vec();
+        if route.strip {
+            chain.push(format!("{id}_strip"));
+        }
+        out.push_str(&format!(
+            "\n[http.routers.{router}]\n  rule = '({hosts}) && (Path(`{path}`) || PathPrefix(`{path}/`))'\n  entryPoints = [\"{entry_point}\"]\n{chain}  service = \"{id}\"\n",
+            hosts = traefik_rule(names),
+            path = route.path,
+            chain = traefik_middleware_line(&chain),
+        ));
+        if let Some(tls) = tls {
+            out.push_str(&format!("  [http.routers.{router}.tls]\n{tls}"));
+        }
+    }
+    out
+}
+
+fn traefik_path_id(stem: &str, i: usize) -> String {
+    format!("serveros_{stem}_path_{i}")
+}
+
+/// Where each of those paths goes, and what takes the path off for the
+/// apps that don't expect it (Traefik sets X-Forwarded-Prefix itself).
+fn traefik_path_services(stem: &str, switches: &Switches) -> String {
+    let mut out = String::new();
+    for (i, (route, port)) in switches.paths().into_iter().enumerate() {
+        let id = traefik_path_id(stem, i);
+        if route.strip {
+            out.push_str(&format!(
+                "\n[http.middlewares.{id}_strip.stripPrefix]\n  prefixes = [\"{}\"]\n",
+                route.path
+            ));
+        }
+        out.push_str(&format!(
+            "\n[http.services.{id}.loadBalancer]\n  [[http.services.{id}.loadBalancer.servers]]\n    url = \"http://127.0.0.1:{port}\"\n"
+        ));
+    }
+    out
+}
+
 /// A Traefik dynamic config (TOML) for one app. Traefik gets and renews
 /// certificates for the plain names itself, through the `serveros`
 /// resolver, and redirects HTTP to HTTPS. Wildcards are plain HTTP, like
@@ -1349,6 +1536,15 @@ fn render_traefik_with(
             rule = traefik_rule(&switches.with_alias(&all)),
             chain = traefik_middleware_line(&chain),
         ));
+        out.push_str(&traefik_path_routers(
+            stem,
+            "",
+            &switches.with_alias(&all),
+            "web",
+            &chain,
+            None,
+            switches,
+        ));
     } else if let Some((cert, key)) = switches.origin_cert() {
         // The panel's certificate covers every name, wildcards too: Traefik
         // gets none of its own.
@@ -1357,6 +1553,15 @@ fn render_traefik_with(
             rule = traefik_rule(&switches.with_alias(&all)),
             chain = traefik_middleware_line(&middlewares),
         ));
+        out.push_str(&traefik_path_routers(
+            stem,
+            "",
+            &switches.with_alias(&all),
+            "websecure",
+            &middlewares,
+            Some(""),
+            switches,
+        ));
     } else {
         let (wildcards, plain) = split_wildcards(domains);
         if !plain.is_empty() {
@@ -1364,6 +1569,15 @@ fn render_traefik_with(
                 "[http.routers.{id}]\n  rule = '{rule}'\n  entryPoints = [\"websecure\"]\n{chain}  service = \"{id}\"\n  [http.routers.{id}.tls]\n    certResolver = \"{TRAEFIK_RESOLVER}\"\n\n[http.routers.{id}-http]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n  middlewares = [\"{id}-https\"]\n  service = \"{id}\"\n\n[http.middlewares.{id}-https.redirectScheme]\n  scheme = \"https\"\n  permanent = true\n",
                 rule = traefik_rule(&switches.with_alias(&plain)),
                 chain = traefik_middleware_line(&middlewares),
+            ));
+            out.push_str(&traefik_path_routers(
+                stem,
+                "",
+                &switches.with_alias(&plain),
+                "websecure",
+                &middlewares,
+                Some(&format!("    certResolver = \"{TRAEFIK_RESOLVER}\"\n")),
+                switches,
             ));
         }
         if !wildcards.is_empty() {
@@ -1375,12 +1589,22 @@ fn render_traefik_with(
                 rule = traefik_rule(&wildcards),
                 chain = traefik_middleware_line(&middlewares),
             ));
+            out.push_str(&traefik_path_routers(
+                stem,
+                "_wildcard",
+                &wildcards,
+                "web",
+                &middlewares,
+                None,
+                switches,
+            ));
         }
     }
     out.push_str(&defs);
 
     out.push_str(&format!("\n[http.services.{id}.loadBalancer]\n"));
     out.push_str(&traefik_servers(&id, switches, upstream_port));
+    out.push_str(&traefik_path_services(stem, switches));
 
     Ok(out)
 }
@@ -1473,6 +1697,16 @@ fn render_http_only_with(
                 chain = traefik_middleware_line(&middlewares),
                 servers = traefik_servers(&id, switches, upstream_port),
             ));
+            out.push_str(&traefik_path_routers(
+                stem,
+                "",
+                &switches.with_alias(&all),
+                "web",
+                &middlewares,
+                None,
+                switches,
+            ));
+            out.push_str(&traefik_path_services(stem, switches));
         }
         ProxyBackend::None => {
             return Err(Failure::new(
@@ -2444,6 +2678,7 @@ impl Proxy {
         if !site.copies.is_empty() || !site.remote.is_empty() {
             self.ensure_balancer(cancel, progress).await?;
         }
+        let writing = SITE_WRITES.lock().await;
         let rendered = self.render_site(&stem, site, plain_http)?;
         self.write_auth_file(&stem, &site_options::load(&self.sites_dir, &stem))?;
         if self.traffic_on() {
@@ -2522,6 +2757,9 @@ impl Proxy {
             );
             return Err(failure);
         }
+        // Getting a certificate can take minutes and writes the site again
+        // itself: other sites don't wait for it.
+        drop(writing);
 
         if !https && !plain_http {
             progress
@@ -2660,6 +2898,7 @@ impl Proxy {
         site: &Site,
         path: &Path,
     ) -> Result<bool, String> {
+        let _writing = SITE_WRITES.lock().await;
         let before = std::fs::read_to_string(path).unwrap_or_default();
         let after = self
             .render_site(stem, site, false)
@@ -3194,6 +3433,12 @@ impl Proxy {
         }
         if let Some(options) = edge.options {
             site_options::validate(options)?;
+            if !options.paths.is_empty() {
+                return Err(Failure::new(
+                    "upstreams",
+                    format!("an edge site can't send paths to other apps: they run on {service}'s own machine"),
+                ));
+            }
         }
 
         let origin_dir = self.origin_dir(&stem);
@@ -3373,6 +3618,11 @@ impl Proxy {
         })
     }
 
+    /// The switches a site has now.
+    pub fn stored_options(&self, service: &str) -> SiteOptions {
+        site_options::load(&self.sites_dir, &crate::git::sanitise(service))
+    }
+
     /// Sets an app's site switches and rewrites its site at once, with no
     /// redeploy. If the proxy won't take the new config, the switches, the
     /// site file and its password file are all put back as they were.
@@ -3388,6 +3638,20 @@ impl Proxy {
             return Err(Self::none_configured());
         }
         let stem = crate::git::sanitise(service);
+        if let Some(own) = options
+            .paths
+            .iter()
+            .find(|r| crate::git::sanitise(&r.app) == stem)
+        {
+            return Err(Failure::new(
+                "site_options",
+                format!(
+                    "{} already goes to {service}: it's the site's own app",
+                    own.path
+                ),
+            ));
+        }
+        let writing = SITE_WRITES.lock().await;
         let path = self.site_file(service);
         let Some((before, site)) = std::fs::read_to_string(&path)
             .ok()
@@ -3446,6 +3710,7 @@ impl Proxy {
             return Err(failure);
         }
         self.reload(cancel, progress).await?;
+        drop(writing);
 
         let switches = self.switches(&stem, &site.domains);
         if options.maintenance {
@@ -3471,6 +3736,11 @@ impl Proxy {
                 .line(format!("{} path redirect(s) set", options.redirects.len()))
                 .await;
         }
+        for route in &options.paths {
+            progress
+                .line(format!("{} goes to {}", route.path, route.app))
+                .await;
+        }
         // A new www name needs to join the certificate for nginx and Apache;
         // Caddy and Traefik get one for it themselves.
         if switches.alias.is_some()
@@ -3488,7 +3758,119 @@ impl Proxy {
             "password": options.basic_auth.is_some(),
             "www": switches.www().map(|(alias, canonical)| serde_json::json!({"from": alias, "to": canonical})),
             "redirects": options.redirects.len(),
+            "paths": options.paths.len(),
         }))
+    }
+
+    /// Whether another app's site sends a path to this one.
+    pub fn has_paths_to(&self, app: &str) -> bool {
+        let app = crate::git::sanitise(app);
+        site_options::all(&self.sites_dir)
+            .iter()
+            .any(|(_, o)| o.paths.iter().any(|r| crate::git::sanitise(&r.app) == app))
+    }
+
+    /// Points every path that goes to `app` at the local port its release
+    /// is on now, or takes those paths off their sites with None (it was
+    /// removed). A release gets a port of its own, so this runs in every
+    /// deploy and rollback, before the release that had the last one stops.
+    /// All the sites change or, when the proxy won't take them, none do.
+    /// How many were rewritten: 0 when nothing goes to the app, or they all
+    /// had the port already.
+    pub async fn point_paths(
+        &self,
+        app: &str,
+        port: Option<u16>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<usize, Failure> {
+        let app = crate::git::sanitise(app);
+        let _writing = SITE_WRITES.lock().await;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for (stem, options) in site_options::all(&self.sites_dir) {
+            let mut next = options.clone();
+            for route in &mut next.paths {
+                if crate::git::sanitise(&route.app) == app {
+                    route.port = port;
+                }
+            }
+            if next != options {
+                before.push((stem.clone(), options));
+                after.push((stem, next));
+            }
+        }
+        if after.is_empty() {
+            return Ok(0);
+        }
+
+        let put_back = |files: &[(PathBuf, String, String)]| {
+            for (stem, options) in &before {
+                let _ = site_options::save(&self.sites_dir, stem, options);
+            }
+            for (path, text, _) in files {
+                let _ = std::fs::write(path, text);
+            }
+        };
+        for (stem, options) in &after {
+            if let Err(e) = site_options::save(&self.sites_dir, stem, options) {
+                put_back(&[]);
+                return Err(Failure::new(
+                    "proxy",
+                    format!("could not save where {app}'s paths go: {e}"),
+                ));
+            }
+        }
+        if self.backend == ProxyBackend::None {
+            return Ok(0);
+        }
+        // A site with no file (its app has no domain now) is written with
+        // these when it next has one.
+        let files: Vec<(PathBuf, String, String)> = self
+            .rerendered(self.plain_http())
+            .into_iter()
+            .filter(|(path, _, _)| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| after.iter().any(|(stem, _)| stem == s))
+            })
+            .collect();
+        if files.is_empty() {
+            return Ok(0);
+        }
+        for (path, _, text) in &files {
+            if let Err(e) = std::fs::write(path, text) {
+                put_back(&files);
+                return Err(Failure::new(
+                    "proxy",
+                    format!("could not write {}: {e}", path.display()),
+                ));
+            }
+        }
+        let loaded = async {
+            self.validate(cancel, progress).await?;
+            self.reload(cancel, progress).await
+        }
+        .await;
+        if let Err(failure) = loaded {
+            put_back(&files);
+            return Err(failure);
+        }
+        for (_, options) in &after {
+            for route in options
+                .paths
+                .iter()
+                .filter(|r| crate::git::sanitise(&r.app) == app)
+            {
+                progress
+                    .line(match port {
+                        Some(port) => format!("{} goes to {app} on port {port}", route.path),
+                        None => format!("{} no longer goes to {app}", route.path),
+                    })
+                    .await;
+            }
+        }
+        Ok(files.len())
     }
 
     fn validate_command(&self) -> (tokio::process::Command, Duration) {
@@ -4944,7 +5326,216 @@ mod tests {
                     permanent: false,
                 },
             ],
+            paths: Vec::new(),
         }
+    }
+
+    fn path_to(path: &str, app: &str, strip: bool, port: u16) -> PathRoute {
+        PathRoute {
+            path: path.into(),
+            app: app.into(),
+            strip,
+            port: Some(port),
+        }
+    }
+
+    fn some_paths() -> Vec<PathRoute> {
+        vec![
+            path_to("/api", "api", false, 4131),
+            path_to("/wiki", "wiki", true, 4130),
+            path_to("/wiki/api", "api", false, 4131),
+            PathRoute {
+                port: None,
+                ..path_to("/gone", "gone", true, 0)
+            },
+        ]
+    }
+
+    fn shop() -> Site {
+        Site {
+            domains: vec!["shop.acme.io".into()],
+            port: 4123,
+            https: false,
+            copies: Vec::new(),
+            remote: Vec::new(),
+            edge: None,
+        }
+    }
+
+    #[test]
+    fn a_path_goes_to_another_app_in_every_proxy() {
+        for (backend, wanted) in [
+            (
+                ProxyBackend::Caddy,
+                vec![
+                    "\t@serveros_path_0 path /wiki/api /wiki/api/*\n\thandle @serveros_path_0 {\n\t\treverse_proxy 127.0.0.1:4131\n\t}\n",
+                    "\t@serveros_path_1 path /wiki /wiki/*\n\thandle @serveros_path_1 {\n\t\turi strip_prefix /wiki\n\t\treverse_proxy 127.0.0.1:4130 {\n\t\t\theader_up X-Forwarded-Prefix /wiki\n\t\t}\n\t}\n",
+                    "\thandle {\n\t\treverse_proxy 127.0.0.1:4123\n\t}\n}\n",
+                ],
+            ),
+            (
+                ProxyBackend::Nginx,
+                vec![
+                    "    location = /wiki {\n        proxy_pass http://127.0.0.1:4130/;\n",
+                    "    location /wiki/ {\n        proxy_pass http://127.0.0.1:4130/;\n",
+                    "    location /wiki/api/ {\n        proxy_pass http://127.0.0.1:4131;\n",
+                    "        proxy_set_header X-Forwarded-Prefix /wiki;\n",
+                    "    location / {\n        proxy_pass http://127.0.0.1:4123;\n",
+                ],
+            ),
+            (
+                ProxyBackend::Apache,
+                vec![
+                    "    ProxyPass \"/wiki/api\" \"http://127.0.0.1:4131/wiki/api\" upgrade=websocket\n",
+                    "    ProxyPassMatch \"^/wiki()$\" \"http://127.0.0.1:4130/$1\"\n    ProxyPass \"/wiki/\" \"http://127.0.0.1:4130/\" upgrade=websocket\n",
+                    "    ProxyPass / http://127.0.0.1:4123/ upgrade=websocket\n",
+                ],
+            ),
+            (
+                ProxyBackend::Traefik,
+                vec![
+                    "rule = '(Host(`shop.acme.io`)) && (Path(`/wiki`) || PathPrefix(`/wiki/`))'\n  entryPoints = [\"web\"]\n  middlewares = [\"serveros_shop_path_1_strip\"]\n  service = \"serveros_shop_path_1\"\n",
+                    "[http.middlewares.serveros_shop_path_1_strip.stripPrefix]\n  prefixes = [\"/wiki\"]\n",
+                    "[http.services.serveros_shop_path_1.loadBalancer]\n  [[http.services.serveros_shop_path_1.loadBalancer.servers]]\n    url = \"http://127.0.0.1:4130\"\n",
+                ],
+            ),
+        ] {
+            let dir = temp_dir(&format!("paths-{}", backend.label()));
+            let proxy = proxy_in(backend, &dir);
+            let label = backend.label();
+            let plain = proxy.render_site("shop", &shop(), false).unwrap();
+            let options = SiteOptions {
+                paths: some_paths(),
+                ..Default::default()
+            };
+            site_options::save(&proxy.sites_dir, "shop", &options).unwrap();
+            let text = proxy.render_site("shop", &shop(), false).unwrap();
+            for part in wanted {
+                assert!(text.contains(part), "{label}: {part}\n---\n{text}");
+            }
+            // An app that's gone leaves its path to the site's own app, and
+            // the file still reads back as the site it is.
+            assert!(!text.contains("/gone"), "{label}\n{text}");
+            assert_eq!(read_site(backend, &text), Some(shop()), "{label}");
+
+            // The longer path is asked first where order decides.
+            if matches!(backend, ProxyBackend::Caddy | ProxyBackend::Apache) {
+                assert!(
+                    text.find("/wiki/api").unwrap() < text.find("4130").unwrap(),
+                    "{label}\n{text}"
+                );
+            }
+
+            // Maintenance is this app's: the other apps stay up. The
+            // password is the domain's, so it covers their paths too.
+            let options = SiteOptions {
+                paths: some_paths(),
+                ..all_switches()
+            };
+            site_options::save(&proxy.sites_dir, "shop", &options).unwrap();
+            let text = proxy.render_site("shop", &shop(), false).unwrap();
+            assert!(text.contains("127.0.0.1:4130"), "{label}\n{text}");
+            assert!(!text.contains("127.0.0.1:4123"), "{label}\n{text}");
+            assert!(text.contains(&format!("127.0.0.1:{MAINTENANCE_PORT}")));
+            if backend == ProxyBackend::Nginx {
+                // Each location but the redirects asks for it, and sends
+                // the www name on.
+                assert_eq!(text.matches("proxy_pass ").count(), 7, "{text}");
+                assert_eq!(text.matches("auth_basic_user_file").count(), 7, "{text}");
+                assert_eq!(text.matches("if ($host = ").count(), 7, "{text}");
+            }
+
+            // None that go anywhere writes the site as if there were none.
+            let options = SiteOptions {
+                paths: vec![some_paths().pop().unwrap()],
+                ..Default::default()
+            };
+            site_options::save(&proxy.sites_dir, "shop", &options).unwrap();
+            assert_eq!(proxy.render_site("shop", &shop(), false).unwrap(), plain);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_redirected_path_is_one_nginx_location() {
+        let dir = temp_dir("paths-redirect");
+        let proxy = proxy_in(ProxyBackend::Nginx, &dir);
+        let options = SiteOptions {
+            redirects: vec![site_options::PathRedirect {
+                from: "/wiki".into(),
+                to: "/wiki/".into(),
+                permanent: true,
+            }],
+            paths: vec![path_to("/wiki", "wiki", true, 4130)],
+            ..Default::default()
+        };
+        assert!(site_options::validate(&options).is_ok());
+        site_options::save(&proxy.sites_dir, "shop", &options).unwrap();
+        let text = proxy.render_site("shop", &shop(), false).unwrap();
+        assert_eq!(text.matches("location = /wiki {").count(), 1, "{text}");
+        assert!(text.contains("return 301 /wiki/;"), "{text}");
+        assert!(text.contains("location /wiki/ {"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn paths_follow_their_app_or_nothing_changes() {
+        let dir = temp_dir("point-paths");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = test_progress();
+        let options = SiteOptions {
+            paths: vec![
+                path_to("/wiki", "My_Wiki", true, 4130),
+                path_to("/api", "api", false, 4131),
+            ],
+            ..Default::default()
+        };
+
+        // No proxy to load it (none is installed to check it): the site and
+        // where its paths go stay as they were.
+        let caddy = proxy_in(ProxyBackend::Caddy, &dir);
+        std::fs::create_dir_all(&caddy.include_dir).unwrap();
+        site_options::save(&caddy.sites_dir, "shop", &options).unwrap();
+        let text = caddy.render_site("shop", &shop(), false).unwrap();
+        std::fs::write(caddy.site_file("shop"), &text).unwrap();
+        assert!(caddy.has_paths_to("My_Wiki"));
+        assert!(!caddy.has_paths_to("shop"));
+        assert!(caddy
+            .point_paths("My_Wiki", Some(4140), &mut cancel, &progress)
+            .await
+            .is_err());
+        assert_eq!(site_options::load(&caddy.sites_dir, "shop"), options);
+        assert_eq!(
+            std::fs::read_to_string(caddy.site_file("shop")).unwrap(),
+            text
+        );
+
+        // The port it has already, and an app nothing goes to, need no
+        // proxy at all.
+        for (app, port) in [("My_Wiki", 4130), ("other", 4140)] {
+            assert_eq!(
+                caddy
+                    .point_paths(app, Some(port), &mut cancel, &progress)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        // A site with no domain now keeps its paths right for later.
+        std::fs::remove_file(caddy.site_file("shop")).unwrap();
+        caddy
+            .point_paths("My_Wiki", Some(4140), &mut cancel, &progress)
+            .await
+            .unwrap();
+        caddy
+            .point_paths("api", None, &mut cancel, &progress)
+            .await
+            .unwrap();
+        let kept = site_options::load(&caddy.sites_dir, "shop");
+        assert_eq!(kept.paths[0].port, Some(4140));
+        assert_eq!(kept.paths[1].port, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Renders shop (acme.io and its wildcard) with every switch on, for
@@ -5167,14 +5758,32 @@ mod tests {
             maintenance: true,
             ..Default::default()
         };
+        // Paths other apps answer, with a password and a redirect on one of
+        // them for the last.
+        let paths = SiteOptions {
+            paths: some_paths(),
+            ..Default::default()
+        };
+        let locked = SiteOptions {
+            basic_auth: switches.basic_auth.clone(),
+            redirects: vec![site_options::PathRedirect {
+                from: "/wiki".into(),
+                to: "/wiki/".into(),
+                permanent: true,
+            }],
+            ..paths.clone()
+        };
         // stem, https, behind a tunnel, a certificate, switches.
-        let variants: [(&str, bool, bool, bool, SiteOptions); 6] = [
+        let variants: [(&str, bool, bool, bool, SiteOptions); 9] = [
             ("https", true, false, true, SiteOptions::default()),
             ("nocert", true, false, false, SiteOptions::default()),
             ("tunnel", true, true, false, SiteOptions::default()),
             ("plain", false, false, false, SiteOptions::default()),
             ("switches", true, false, true, switches),
             ("maint", true, false, true, maintenance),
+            ("paths", false, false, false, paths.clone()),
+            ("pathstunnel", true, true, false, paths),
+            ("pathslocked", true, false, true, locked),
         ];
         // Caddy and nginx twice: on every address, and kept to 127.0.0.2
         // (proxy_address), under `<proxy>-bound`. Linux has all of 127/8 on

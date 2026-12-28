@@ -7,7 +7,8 @@
 # sites: one over plain HTTP to the same copies, and one with the panel's
 # certificate whose copies are on other machines. Each proxy's own check
 # must pass, then the proxy is started and requests to both plain HTTP
-# sites must reach all three copies.
+# sites must reach all three copies. Sites with paths that go to other apps
+# must send each request to the right one, with or without the path.
 # Caddy and nginx then load the same sites kept to one address
 # (proxy_address, 127.0.0.2), and nothing may answer on 127.0.0.1.
 #
@@ -66,11 +67,12 @@ import http.server, threading
 def serve(port):
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            body = str(port).encode()
+            seen = self.headers.get
+            body = str(port).encode() if port < 4130 and self.path == "/" else " ".join([str(port), self.path, seen("X-Forwarded-Prefix") or "-", seen("X-Forwarded-Proto") or "-"]).encode()
             self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
         def log_message(self, *a): pass
     http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
-for p in (4123, 4124, 4125): threading.Thread(target=serve, args=(p,), daemon=True).start()
+for p in (4123, 4124, 4125, 4130, 4131): threading.Thread(target=serve, args=(p,), daemon=True).start()
 threading.Event().wait()
 ' >/dev/null || exit 1
 
@@ -100,6 +102,58 @@ all_answered() { # proxy
         [ "$got" = "4123 4124 4125" ] || ok=1
     done
     return $ok
+}
+# Whether paths on a site reach the app they go to (4130 has its path taken
+# off, 4131 doesn't) and everything else the site's own (4123 to 4125).
+paths_answered() {
+    docker exec $B python3 -c '
+import http.client, ssl, sys, time
+at = sys.argv[1]
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+def ask(host, path, tls=False, auth=None):
+    if tls:
+        import socket
+        c = http.client.HTTPSConnection(host, 443, context=ctx, timeout=5)
+        c.sock = ctx.wrap_socket(socket.create_connection((at, 443), timeout=5), server_hostname=host)
+    else:
+        c = http.client.HTTPConnection(at, 80, timeout=5)
+    c.request("GET", path, headers={"Host": host, **({"Authorization": auth} if auth else {})})
+    r = c.getresponse()
+    return r.status, (r.getheader("Location") or r.read().decode())
+OWN = "own"
+wanted = []
+for host, proto in (("paths.acme.test", "http"), ("pathstunnel.acme.test", "https")):
+    wanted += [
+        (host, "/wiki", f"4130 / /wiki {proto}"),
+        (host, "/wiki/", f"4130 / /wiki {proto}"),
+        (host, "/wiki/a/b?q=1&r=a%20b", f"4130 /a/b?q=1&r=a%20b /wiki {proto}"),
+        (host, "/wiki/api", f"4131 /wiki/api - {proto}"),
+        (host, "/wiki/api/x?y=1", f"4131 /wiki/api/x?y=1 - {proto}"),
+        (host, "/wiki/apis", f"4130 /apis /wiki {proto}"),
+        (host, "/api", f"4131 /api - {proto}"),
+        (host, "/api/users/1", f"4131 /api/users/1 - {proto}"),
+        (host, "/wikis", OWN), (host, "/apiary/x", OWN), (host, "/x/wiki/", OWN), (host, "/gone/x", OWN),
+    ]
+bad = 0
+for host, path, want in wanted:
+    for _ in range(20):
+        try:
+            status, got = ask(host, path)
+        except OSError as e:
+            status, got = 0, str(e)
+        if status == 200: break
+        time.sleep(0.5)
+    ok = status == 200 and (got.split()[0] in ("4123", "4124", "4125") and got.split()[1] == path if want == OWN else got == want)
+    if not ok:
+        bad += 1; print("  " + host + path, "->", status, got, "(wanted", want + ")")
+for path in ("/", "/wiki/", "/api/x"):
+    status, got = ask("pathslocked.acme.test", path, tls=True)
+    if status != 401: bad += 1; print("  pathslocked" + path, "without the password ->", status, got)
+status, got = ask("pathslocked.acme.test", "/wiki", tls=True)
+if status != 301 or not got.endswith("/wiki/"): bad += 1; print("  pathslocked/wiki ->", status, got)
+print("  %d paths asked, %d wrong" % (len(wanted) + 4, bad))
+raise SystemExit(1 if bad else 0)
+' "$AT"
 }
 # Whether the proxy answers HTTPS for the edge site with the panel's
 # certificate, by its fingerprint, for each name given.
@@ -151,6 +205,7 @@ sleep 1
 docker exec pc-nginx nginx -t 2>&1 | tee "$OUT/nginx.out"
 result "nginx -t" "${PIPESTATUS[0]}"
 all_answered nginx; result "nginx shares requests between the copies" $?
+paths_answered; result "nginx sends each path to its app" $?
 serves_origin nginx edgeorigin.acme.test; result "nginx serves the edge site with the panel's certificate" $?
 docker logs pc-nginx 2>&1 | grep -iE "emerg|error" | head
 docker rm -f pc-nginx >/dev/null
@@ -171,6 +226,7 @@ docker exec pc-apache apache2ctl configtest 2>&1 | tee "$OUT/apache.out"
 result "apache2ctl configtest" "${PIPESTATUS[0]}"
 docker exec pc-apache apache2ctl start 2>&1
 all_answered Apache; result "Apache shares requests between the copies" $?
+paths_answered; result "Apache sends each path to its app" $?
 serves_origin apache edgeorigin.acme.test; result "Apache serves the edge site with the panel's certificate" $?
 docker exec pc-apache sh -c "grep -iE 'emerg|error' /var/log/apache2/error.log | head"
 docker rm -f pc-apache >/dev/null
@@ -188,6 +244,7 @@ run pc-caddy $CADDY_IMAGE caddy run --config "$OUT/caddy/Caddyfile" --adapter ca
 docker exec pc-caddy caddy validate --config "$OUT/caddy/Caddyfile" --adapter caddyfile 2>&1 | tail -3 | tee "$OUT/caddy.out"
 result "caddy validate" "${PIPESTATUS[0]}"
 all_answered Caddy; result "Caddy shares requests between the copies" $?
+paths_answered; result "Caddy sends each path to its app" $?
 serves_origin caddy edgeorigin.acme.test a.edgeorigin.acme.test; result "Caddy serves the edge site with the panel's certificate" $?
 docker rm -f pc-caddy >/dev/null
 
@@ -201,6 +258,7 @@ run pc-traefik $TRAEFIK_IMAGE \
     --providers.file.directory="$OUT/traefik/serveros.d" --providers.file.watch=true \
     --api.insecure=true --log.level=INFO
 all_answered Traefik; result "Traefik shares requests between the copies" $?
+paths_answered; result "Traefik sends each path to its app" $?
 serves_origin traefik edgeorigin.acme.test a.edgeorigin.acme.test; result "Traefik serves the edge site with the panel's certificate" $?
 docker exec $B python3 -c '
 import json, urllib.request
