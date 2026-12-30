@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use daemon_deploy::container::APP_LABEL;
+use daemon_deploy::releases::{Release, ReleaseLedger};
 use daemon_jobs::{Failure, JobContext};
 use daemon_protocol::{AdoptedCapability, DeploySpec, ServiceOrigin};
 use daemon_services::{ManagedService, Registry, RunBy};
@@ -446,57 +447,54 @@ fn is_release_of(service: &str, container: &str, apps: &BTreeMap<String, String>
     (1..=12).contains(&commit.len()) && commit.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-pub async fn register_earlier_deploys(app: &App) -> usize {
-    let registry = Registry::new(&app.state);
-    let now = daemon_state::State::now();
-    let rows = docker_lines(&[
-        "ps",
-        "-a",
-        "--format",
-        "{{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}",
-    ])
-    .await;
+/// A container on the machine, as `docker ps -a` lists it.
+struct Listed {
+    id: String,
+    name: String,
+    project: String,
+    compose_service: String,
+    app: String,
+}
 
-    let mut count = 0;
-    for row in rows {
-        let mut cols = row.split('\t');
-        let (Some(id), Some(name)) = (cols.next(), cols.next()) else {
-            continue;
-        };
-        let project = cols.next().unwrap_or("").trim();
-        let compose_service = cols.next().unwrap_or("").trim();
+impl Listed {
+    fn parse(row: &str) -> Option<Self> {
+        let mut cols = row.split('\t').map(|c| c.trim().to_string());
+        Some(Self {
+            id: cols.next().filter(|id| !id.is_empty())?,
+            name: cols.next()?,
+            project: cols.next().unwrap_or_default(),
+            compose_service: cols.next().unwrap_or_default(),
+            app: cols.next().unwrap_or_default(),
+        })
+    }
 
-        let run_by = if project.starts_with("serveros-") {
+    fn key(&self) -> String {
+        format!("docker:{}", &self.id[..self.id.len().min(12)])
+    }
+
+    /// The container as a service ServerOS deployed, or None when it isn't one.
+    fn created(&self) -> Option<ManagedService> {
+        let run_by = if self.project.starts_with("serveros-") {
             RunBy::Compose {
-                container: name.to_string(),
-                project: project.to_string(),
+                container: self.name.clone(),
+                project: self.project.clone(),
                 dir: String::new(),
-                service: (!compose_service.is_empty()).then(|| compose_service.to_string()),
+                service: (!self.compose_service.is_empty()).then(|| self.compose_service.clone()),
             }
-        } else if project.is_empty() && name.starts_with("serveros-") {
+        } else if self.project.is_empty() && self.name.starts_with("serveros-") {
             RunBy::Docker {
-                container: name.to_string(),
+                container: self.name.clone(),
             }
         } else {
-            continue;
+            return None;
         };
 
-        let key = format!("docker:{}", &id[..id.len().min(12)]);
-        let already_created = registry
-            .get(&key)
-            .ok()
-            .flatten()
-            .is_some_and(|m| m.origin == ServiceOrigin::Created);
-        if already_created {
-            continue;
-        }
-
-        let _ = registry.upsert(ManagedService {
-            key: key.clone(),
-            name: name.to_string(),
+        Some(ManagedService {
+            key: self.key(),
+            name: self.name.clone(),
             run_by,
             origin: ServiceOrigin::Created,
-            adopted_at: now,
+            adopted_at: daemon_state::State::now(),
             capabilities: vec![
                 AdoptedCapability::Lifecycle,
                 AdoptedCapability::Logs,
@@ -508,12 +506,113 @@ pub async fn register_earlier_deploys(app: &App) -> usize {
             config_paths: Vec::new(),
             data_dir: None,
             added_artifacts: Vec::new(),
-        });
+        })
+    }
+}
+
+async fn listed() -> Vec<Listed> {
+    docker_lines(&[
+        "ps",
+        "-a",
+        "--format",
+        &format!(
+            "{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label \"com.docker.compose.project\"}}}}\t{{{{.Label \"com.docker.compose.service\"}}}}\t{{{{.Label \"{APP_LABEL}\"}}}}"
+        ),
+    ])
+    .await
+    .iter()
+    .filter_map(|row| Listed::parse(row))
+    .collect()
+}
+
+/// The live release of the app `container` belongs to, when `container` is
+/// another of its containers: one kept for a rollback, or a copy. None when
+/// it's the live one itself, isn't a release, or its app has nothing live.
+fn live_instead_of<'a>(
+    container: &Listed,
+    live: &'a [(String, Release)],
+    all: &[Listed],
+) -> Option<&'a Release> {
+    if !container.project.is_empty() {
+        return None;
+    }
+    let apps = BTreeMap::from([(container.name.clone(), container.app.clone())]);
+    live.iter()
+        .find(|(service, _)| is_release_of(service, &container.name, &apps))
+        .map(|(_, release)| release)
+        // One on record whose container is gone replaces nothing.
+        .filter(|r| r.container != container.name && all.iter().any(|c| c.name == r.container))
+}
+
+/// Registers what earlier deploys left running or stopped, except an app's
+/// containers beside its live one. Those use the live one's volumes, so they
+/// aren't services of their own to back up; any registered before go.
+pub async fn register_earlier_deploys(app: &App) -> usize {
+    let registry = Registry::new(&app.state);
+    let all = listed().await;
+    let live = ReleaseLedger::new(&app.state).live_releases();
+
+    let mut count = 0;
+    for container in &all {
+        let Some(service) = container.created() else {
+            continue;
+        };
+        let key = service.key.clone();
+        let already_created = registry
+            .get(&key)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.origin == ServiceOrigin::Created);
+        if live_instead_of(container, &live, &all).is_some() {
+            if already_created {
+                let _ = registry.remove(&key);
+            }
+            continue;
+        }
+        if already_created {
+            continue;
+        }
+
+        let _ = registry.upsert(service);
         app.broker.record_created_service(key);
         count += 1;
     }
 
     count
+}
+
+/// A container ServerOS deployed that isn't registered as a service: a
+/// release kept for a rollback, or a copy. Jobs can still name one.
+pub async fn unregistered(app: &App, key: &str) -> Option<ManagedService> {
+    let service = listed()
+        .await
+        .iter()
+        .find(|c| c.key() == key)
+        .and_then(Listed::created)?;
+    app.broker.record_created_service(key.to_string());
+    Some(service)
+}
+
+/// The service to restore `service`'s snapshots into: itself, or its app's
+/// live release when `service` is one that was replaced. They share the
+/// app's volumes, so it's the live one that has to stop meanwhile, and the
+/// replaced one must not start. It keeps `service`'s name, which its
+/// snapshots are filed under.
+pub async fn restores_into(app: &App, service: &ManagedService) -> ManagedService {
+    let live = ReleaseLedger::new(&app.state).live_releases();
+    let all = listed().await;
+    let container = all
+        .iter()
+        .find(|c| c.key() == service.key)
+        .and_then(|c| live_instead_of(c, &live, &all))
+        .map(|release| release.container.clone());
+    match container {
+        Some(container) => ManagedService {
+            run_by: RunBy::Docker { container },
+            ..service.clone()
+        },
+        None => service.clone(),
+    }
 }
 
 fn sanitise(service: &str) -> String {
@@ -737,6 +836,61 @@ mod tests {
         assert_eq!(
             daemon_deploy::container::container_name("my app", "abc1234"),
             "serveros-my-app-abc1234"
+        );
+    }
+
+    #[test]
+    fn only_an_apps_live_container_is_a_service_of_its_own() {
+        let listed = |rows: &[&str]| -> Vec<Listed> {
+            rows.iter().filter_map(|row| Listed::parse(row)).collect()
+        };
+        let live = |container: &str| {
+            let release: Release = serde_json::from_value(json!({
+                "commit": "bbb", "image": "x", "container": container,
+                "port": 21000, "deployed_at": 0, "status": "live",
+            }))
+            .unwrap();
+            vec![("shop".to_string(), release)]
+        };
+        let all = listed(&[
+            "0123456789abcdef\tserveros-shop-bbb\t\t\tshop",
+            "1\tserveros-shop-aaa\t\t\tshop",
+            "2\tserveros-shop-bbb-c2\t\t\tshop",
+            "3\tserveros-shop-ccc",
+            "4\tserveros-shop-api-aaa\t\t\tshop-api",
+            "5\tserveros-shop-web-1\tserveros-shop\tweb\t",
+            "6\tpostgres\t\t\t",
+        ]);
+        let beside = |live: &[(String, Release)], all: &[Listed]| -> Vec<String> {
+            all.iter()
+                .filter(|c| live_instead_of(c, live, all).is_some())
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        // Kept releases, labelled or not, and copies; never the live one
+        // (running or stopped), another app's, a stack's or a stranger's.
+        assert_eq!(
+            beside(&live("serveros-shop-bbb"), &all),
+            [
+                "serveros-shop-aaa",
+                "serveros-shop-bbb-c2",
+                "serveros-shop-ccc"
+            ]
+        );
+        // Nothing live, or its container is gone: none is ruled out.
+        assert!(beside(&[], &all).is_empty());
+        assert!(beside(&live("serveros-shop-ddd"), &all).is_empty());
+
+        assert_eq!(all[0].key(), "docker:0123456789ab");
+        assert!(all[6].created().is_none());
+        assert_eq!(
+            all[5].created().unwrap().run_by,
+            RunBy::Compose {
+                container: "serveros-shop-web-1".into(),
+                project: "serveros-shop".into(),
+                dir: String::new(),
+                service: Some("web".into()),
+            }
         );
     }
 

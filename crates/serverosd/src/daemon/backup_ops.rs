@@ -616,6 +616,33 @@ pub async fn strategy_for(service: &ManagedService) -> Result<Strategy, Failure>
     })
 }
 
+/// How to restore `service`'s snapshots into `into`, from
+/// `service_ops::restores_into`: the way `into` is backed up. Files that
+/// `service` mounts and `into` doesn't are part of it too, so the
+/// pre-restore snapshot has all that the restore can write over.
+pub async fn restore_strategy(
+    service: &ManagedService,
+    into: &ManagedService,
+) -> Result<Strategy, Failure> {
+    if into.run_by == service.run_by {
+        return strategy_for(service).await;
+    }
+    match data_strategy(into).await? {
+        Some(Strategy::Files { mut paths }) => {
+            if let Some(Strategy::Files { paths: own }) = data_strategy(service).await? {
+                for path in own {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            Ok(Strategy::Files { paths })
+        }
+        Some(database) => Ok(database),
+        None => strategy_for(service).await,
+    }
+}
+
 /// Like `strategy_for`, but None when there's simply nothing to copy, so a
 /// deploy can snapshot what has data and pass over what doesn't.
 pub async fn data_strategy(service: &ManagedService) -> Result<Option<Strategy>, Failure> {

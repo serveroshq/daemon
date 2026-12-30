@@ -267,8 +267,12 @@ async fn managed(app: &App, key: &str) -> Result<ManagedService, Failure> {
         return Ok(service);
     }
 
-    if key.starts_with("docker:") && super::service_ops::register_earlier_deploys(app).await > 0 {
+    if key.starts_with("docker:") {
+        super::service_ops::register_earlier_deploys(app).await;
         if let Some(service) = lookup()? {
+            return Ok(service);
+        }
+        if let Some(service) = super::service_ops::unregistered(app, key).await {
             return Ok(service);
         }
     }
@@ -1456,6 +1460,10 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 .await;
             grant.finish(&result.as_ref().map(|_| ()), None);
             if let Ok(rolled) = &result {
+                // The release it went back to is the app's service now, not
+                // the one it replaced.
+                super::service_ops::register_earlier_deploys(&app).await;
+                app.discovery_wake.notify_one();
                 let manifest = app.paths.manifest_file();
                 for copy in &rolled.copies {
                     let _ = daemon_uninstall::Manifest::record(
@@ -1478,7 +1486,8 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let all = async {
                 for wanted in &restore {
                     let managed = managed(&app, &wanted.service).await?;
-                    let strategy = super::backup_ops::strategy_for(&managed).await?;
+                    let into = super::service_ops::restores_into(&app, &managed).await;
+                    let strategy = super::backup_ops::restore_strategy(&managed, &into).await?;
                     // Older panels send no number on a rollback; it keeps
                     // the one the panel last sent for the service then.
                     let (grant, keep) = super::backup_ops::keep_once_allowed(
@@ -1494,8 +1503,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                         },
                     )?;
                     let result =
-                        restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, keep)
-                            .await;
+                        restore_one(&app, &ctx, &into, &strategy, &wanted.snapshot, keep).await;
                     grant.finish(
                         &result.as_ref().map(|_| ()),
                         result
@@ -1824,9 +1832,10 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             received,
         } => {
             let managed = managed(&app, &service).await?;
+            let into = super::service_ops::restores_into(&app, &managed).await;
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
-            let strategy = super::backup_ops::strategy_for(&managed).await?;
+            let strategy = super::backup_ops::restore_strategy(&managed, &into).await?;
             let (grant, keep) = super::backup_ops::keep_once_allowed(
                 &app.state,
                 &machine_id(&app),
@@ -1853,7 +1862,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     None => None,
                 };
                 let (safety, restored) =
-                    restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await?;
+                    restore_one(&app, &ctx, &into, &strategy, &snapshot, keep).await?;
                 // Restored, and kept with this machine's own snapshots: the
                 // copy sent here isn't needed any more.
                 if let Some(folder) = sent_from {
