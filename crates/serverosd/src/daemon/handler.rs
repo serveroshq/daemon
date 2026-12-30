@@ -1121,6 +1121,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     let strategy = match super::backup_ops::data_strategy(&target).await {
                         Ok(Some(strategy)) => strategy,
                         Ok(None) => continue,
+                        // Nothing can snapshot it any more, and deploying is
+                        // how an app gets its container back.
+                        Err(_) if super::service_ops::is_gone(&target).await => {
+                            ctx.progress
+                                .line(format!(
+                                    "{} isn't on this machine any more, so it wasn't snapshotted; its volumes are left as they are",
+                                    target.name
+                                ))
+                                .await;
+                            continue;
+                        }
                         Err(failure) => {
                             grant.finish(&Err(failure.clone()), None);
                             return Err(failure);

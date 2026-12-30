@@ -31,10 +31,23 @@ pub async fn container_exists(key: &str) -> bool {
         .await
     {
         Ok(out) => {
-            out.status.success()
-                || !String::from_utf8_lossy(&out.stderr).contains("No such container")
+            out.status.success() || !no_such_container(&String::from_utf8_lossy(&out.stderr))
         }
         Err(_) => true,
+    }
+}
+
+/// Whether Docker said the container isn't there, not that it couldn't look.
+fn no_such_container(stderr: &str) -> bool {
+    stderr.contains("No such container")
+}
+
+/// Whether `service`'s container was removed outside ServerOS, by hand or by
+/// a prune while it was stopped. Not when Docker can't say.
+pub async fn is_gone(service: &ManagedService) -> bool {
+    match container_of(service) {
+        Some(container) => !container_exists(&format!("docker:{container}")).await,
+        None => false,
     }
 }
 
@@ -684,6 +697,21 @@ mod tests {
             "ghcr.io/pterodactyl/yolks:java_17"
         ));
         assert!(!is_daemon_dependency("/my-serverosd-notes", "nginx:1.27"));
+    }
+
+    #[test]
+    fn a_container_is_only_gone_when_docker_says_so() {
+        assert!(no_such_container(
+            "Error response from daemon: No such container: serveros-shop-abc1234\n"
+        ));
+        for couldnt_look in [
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+            "permission denied while trying to connect to the Docker daemon socket",
+            "Error response from daemon: context deadline exceeded",
+            "",
+        ] {
+            assert!(!no_such_container(couldnt_look), "{couldnt_look}");
+        }
     }
 
     #[test]
