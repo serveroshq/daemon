@@ -1720,6 +1720,13 @@ pub struct DeploySpec {
     /// every copy shares, so it may run as `replicas` copies all the same.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_storage: bool,
+    /// Two releases of the app may write to its volumes at once, so the
+    /// live one keeps serving while the new one starts. Without it, an app
+    /// that keeps data in a volume is stopped first and is down until the
+    /// new release is up: two servers on one database's files lose what
+    /// was saved to them. An app that writes to no volume always overlaps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlap: bool,
     /// As on `Job::Scale`: the Compose file's service to run as `replicas`
     /// copies, or as many as run now when `replicas` is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]

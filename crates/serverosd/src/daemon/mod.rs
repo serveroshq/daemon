@@ -154,6 +154,23 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             });
         }
 
+        {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move {
+                // Docker may still be starting, after a reboot.
+                for _ in 0..30 {
+                    if !app.deployer.handovers_left() {
+                        break;
+                    }
+                    let back = app.deployer.finish_handovers().await;
+                    if !back.is_empty() {
+                        warn!(?back, "started apps again that a deploy had stopped when the daemon last stopped");
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+        }
+
         if recent_starts > 5 {
             app.raise(daemon_protocol::Event {
                 kind: daemon_protocol::EventKind::DaemonRestarted,
