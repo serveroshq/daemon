@@ -3,6 +3,7 @@
 //! and reading an image's installed packages.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine;
@@ -198,6 +199,8 @@ pub fn parse_df(df: &Value) -> Value {
                 "tags": tags,
                 "digests": digests,
                 "size": image.get("Size").and_then(Value::as_i64).unwrap_or(0).max(0),
+                // Layers other images have too: removing this one leaves them.
+                "shared": image.get("SharedSize").and_then(Value::as_i64).unwrap_or(0).max(0),
                 "created": image.get("Created").and_then(Value::as_i64).unwrap_or(0),
                 "containers": users,
             })
@@ -226,6 +229,37 @@ pub fn parse_df(df: &Value) -> Value {
                 "project": labels.and_then(|l| l.get("com.docker.compose.project")).and_then(Value::as_str),
                 "anonymous": anonymous(&name, labels),
                 "containers": users,
+            })
+        })
+        .collect();
+
+    let made: Vec<Value> = containers
+        .iter()
+        .map(|container| {
+            let label = |name: &str| {
+                container
+                    .pointer("/Labels")
+                    .and_then(|l| l.get(name))
+                    .and_then(Value::as_str)
+            };
+            let mounted: Vec<&str> = container
+                .get("Mounts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|m| m.get("Type").and_then(Value::as_str) == Some("volume"))
+                .filter_map(|m| m.get("Name").and_then(Value::as_str))
+                .collect();
+            json!({
+                "id": container.get("Id").and_then(Value::as_str).unwrap_or(""),
+                "name": container_name(container),
+                "image": container.get("ImageID").and_then(Value::as_str).unwrap_or(""),
+                "running": container.get("State").and_then(Value::as_str) == Some("running"),
+                // What it wrote outside its volumes: gone when it's replaced.
+                "written": container.get("SizeRw").and_then(Value::as_i64).unwrap_or(0).max(0),
+                "volumes": mounted,
+                "app": label("com.serveros.app"),
+                "project": label("com.docker.compose.project"),
             })
         })
         .collect();
@@ -259,6 +293,8 @@ pub fn parse_df(df: &Value) -> Value {
         "volumes": volumes,
         "build_cache": {"size": cache_size, "reclaimable": cache_reclaimable},
         "containers": containers.len(),
+        "container_list": made,
+        "layers": df.get("LayersSize").and_then(Value::as_i64).unwrap_or(0).max(0),
     })
 }
 
@@ -454,6 +490,45 @@ pub fn settled(inspect: &Value, waited: Duration) -> Option<std::result::Result<
     }
 }
 
+/// Where Docker keeps its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Store {
+    /// Its own folder (`/var/lib/docker`), with volumes and container logs.
+    pub root: PathBuf,
+    /// The folder images and the build cache are in: one inside `root`, or
+    /// containerd's when Docker leaves images to it (new installs since
+    /// Docker 29).
+    pub layers: PathBuf,
+}
+
+fn parse_store(info: &Value) -> Option<Store> {
+    let root = PathBuf::from(info.get("DockerRootDir")?.as_str()?);
+    if !root.is_absolute() {
+        return None;
+    }
+    let containerd = info
+        .get("DriverStatus")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|pair| {
+            pair.pointer("/1")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.starts_with("io.containerd.snapshotter"))
+        });
+    let layers = if containerd {
+        PathBuf::from("/var/lib/containerd")
+    } else {
+        let driver = info.get("Driver").and_then(Value::as_str)?;
+        if driver.is_empty() || driver.contains('/') || driver.starts_with('.') {
+            return None;
+        }
+        root.join(driver)
+    };
+
+    Some(Store { root, layers })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pulled {
     pub reference: String,
@@ -482,6 +557,23 @@ impl DockerAdapter {
         };
         let df = slow.get_json("/system/df", "read disk usage").await?;
         Ok(parse_df(&df))
+    }
+
+    /// Where Docker keeps things on this machine.
+    pub async fn store(&self) -> Result<Store> {
+        let info = self.get_json("/info", "read Docker's settings").await?;
+        parse_store(&info)
+            .ok_or_else(|| ServiceError::Docker("Docker didn't say where it keeps images".into()))
+    }
+
+    /// `(id, name)` of every container, running or not.
+    pub async fn names(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .containers()
+            .await?
+            .iter()
+            .filter_map(|c| Some((c.get("Id")?.as_str()?.to_string(), container_name(c))))
+            .collect())
     }
 
     async fn containers(&self) -> Result<Vec<Value>> {
@@ -1272,6 +1364,57 @@ mod tests {
         assert_eq!(out["volumes"][1]["size"], Value::Null);
         assert_eq!(out["volumes"][1]["anonymous"], true);
         assert_eq!(out["build_cache"], json!({"size": 130, "reclaimable": 100}));
+    }
+
+    #[test]
+    fn each_container_says_which_app_it_is_and_what_it_wrote() {
+        let out = parse_df(&json!({
+            "LayersSize": 1234,
+            "Images": [{"Id": "sha256:1", "RepoTags": ["shop:1"], "Size": 400, "SharedSize": 150}],
+            "Containers": [
+                {"Id": "c1", "Names": ["/serveros-shop-a"], "ImageID": "sha256:1", "State": "running", "SizeRw": 77,
+                 "Labels": {"com.serveros.app": "shop"},
+                 "Mounts": [{"Type": "volume", "Name": "uploads"}, {"Type": "bind", "Source": "/srv"}]},
+                {"Id": "c2", "Names": ["/old"], "ImageID": "sha256:1", "State": "exited", "Labels": null}
+            ]
+        }));
+
+        assert_eq!(out["layers"], 1234);
+        assert_eq!(out["images"][0]["shared"], 150);
+        assert_eq!(out["containers"], 2);
+        assert_eq!(
+            out["container_list"][0],
+            json!({
+                "id": "c1", "name": "serveros-shop-a", "image": "sha256:1", "running": true,
+                "written": 77, "volumes": ["uploads"], "app": "shop", "project": null,
+            })
+        );
+        assert_eq!(out["container_list"][1]["running"], false);
+        assert_eq!(out["container_list"][1]["written"], 0);
+    }
+
+    #[test]
+    fn images_are_where_the_driver_keeps_them() {
+        let overlay = json!({"DockerRootDir": "/data/docker", "Driver": "overlay2", "DriverStatus": [["Backing Filesystem", "extfs"]]});
+        assert_eq!(
+            parse_store(&overlay).unwrap().layers,
+            PathBuf::from("/data/docker/overlay2")
+        );
+        let containerd = json!({"DockerRootDir": "/var/lib/docker", "Driver": "overlayfs", "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]]});
+        assert_eq!(
+            parse_store(&containerd).unwrap(),
+            Store {
+                root: "/var/lib/docker".into(),
+                layers: "/var/lib/containerd".into(),
+            }
+        );
+        for odd in [
+            json!({}),
+            json!({"DockerRootDir": "docker", "Driver": "overlay2"}),
+            json!({"DockerRootDir": "/var/lib/docker", "Driver": "../.."}),
+        ] {
+            assert_eq!(parse_store(&odd), None);
+        }
     }
 
     #[test]

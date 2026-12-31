@@ -1598,6 +1598,31 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
+        Job::DiskClean {
+            what,
+            images,
+            build_cache,
+        } => {
+            let grant = authorize(Operation::Machine(MachineOp::CleanDisk))?;
+            let result = super::disk_clean::clean(&ctx, &what, &images, build_cache).await;
+            if let Ok(done) = &result {
+                for kept in done["skipped"].as_array().into_iter().flatten() {
+                    let text = |key: &str| kept[key].as_str().unwrap_or("").to_string();
+                    ctx.progress
+                        .line(format!("left {}: {}", text("what"), text("reason")))
+                        .await;
+                }
+            }
+            let asked: Vec<String> = what
+                .iter()
+                .filter_map(|w| json!(w).as_str().map(str::to_string))
+                .chain((!images.is_empty()).then(|| format!("{} images", images.len())))
+                .chain(build_cache.then(|| "build cache".to_string()))
+                .collect();
+            grant.finish(&result.as_ref().map(|_| ()), Some(&asked.join(", ")));
+            result
+        }
+
         Job::DockerResources => {
             let grant = authorize(Operation::Machine(MachineOp::ListContainers))?;
             ctx.progress.phase("reading", Some(10)).await;

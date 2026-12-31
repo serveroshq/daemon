@@ -1367,6 +1367,19 @@ pub enum Job {
         #[serde(default)]
         build_cache: bool,
     },
+    /// Frees disk space: the kinds of leftovers named, the images named
+    /// (only ones no container uses) and Docker's build cache when asked.
+    /// Never an app's data, a volume or a file by path. A job of its own,
+    /// so an older daemon refuses it.
+    DiskClean {
+        #[serde(default)]
+        what: Vec<DiskTarget>,
+        /// Image ids (`sha256:…`).
+        #[serde(default)]
+        images: Vec<String>,
+        #[serde(default)]
+        build_cache: bool,
+    },
     /// Pulls a container's image again and, when there's a newer one,
     /// recreates the container on it with the same settings. If the new
     /// container doesn't stay up, the old one is put back. Any container
@@ -1507,6 +1520,22 @@ pub struct PathRedirect {
     /// 301 when true, 302 when false.
     #[serde(default = "default_true")]
     pub permanent: bool,
+}
+
+/// What `disk_clean` can clear besides Docker's images and build cache.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskTarget {
+    /// Packages apt, dnf or yum downloaded and already installed.
+    Packages,
+    /// The systemd journal, down to its newest 200 MB.
+    Journal,
+    /// Logs in /var/log that were rotated out more than a day ago.
+    OldLogs,
+    /// Crash reports and core dumps.
+    CrashDumps,
+    /// The logs of containers whose log has grown past 50 MB, emptied.
+    ContainerLogs,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -3012,6 +3041,18 @@ mod tests {
                 build_cache: true,
             }
         );
+
+        let raw = serde_json::json!({"type": "disk_clean", "what": ["journal", "old_logs"], "build_cache": true});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::DiskClean {
+                what: vec![DiskTarget::Journal, DiskTarget::OldLogs],
+                images: vec![],
+                build_cache: true,
+            }
+        );
+        let raw = serde_json::json!({"type": "disk_clean", "what": ["home"]});
+        assert!(serde_json::from_value::<Job>(raw).is_err());
 
         let raw = serde_json::json!({"type": "image_update", "service": "docker:abc123"});
         assert_eq!(

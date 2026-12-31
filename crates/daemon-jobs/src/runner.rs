@@ -444,6 +444,7 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::DockerInstall => "docker_install",
         Job::Snapshots { .. } => "snapshots",
         Job::DiskUsage { .. } => "disk_usage",
+        Job::DiskClean { .. } => "disk_clean",
         Job::ServiceClone { .. } => "service_clone",
         Job::Network(_) => "network",
         Job::Tunnel { .. } => "tunnel",

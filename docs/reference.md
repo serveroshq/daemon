@@ -144,6 +144,18 @@ firewall = "ufw"     # ufw | nftables | iptables | none
   Docker on a machine from Docker's own repository, and `repo_inspect`
   reads what's in a repository without building it. Build methods,
   settings and both jobs are in [docs/deploys.md](deploys.md).
+- **Disk space**: the read-only `disk_usage` job says what's on a disk:
+  every folder and file of 10 MB or more, what Docker keeps and for which
+  container, deleted files a process still holds open, and what could be
+  cleared. It reads names and sizes at low priority for at most a minute,
+  and leaves Docker's image folders to Docker's own figures. `disk_clean`
+  clears only what the panel names, and only these: downloaded packages,
+  the journal down to its newest 200 MB, logs in `/var/log` that were
+  rotated out over a day ago (never the audit trail, or a database's own
+  files kept there), crash dumps, container logs past 50 MB (emptied, so
+  nothing restarts), images no container uses, and Docker's build cache.
+  It never takes a path, a volume or an app's data. Refused in read-only
+  mode.
 - **Serverless builds**: the `serverless_build` job builds an app that
   runs somewhere else (Cloudflare Workers, AWS Lambda, a static site on
   Cloudflare or S3) on the machine. The daemon clones the repository

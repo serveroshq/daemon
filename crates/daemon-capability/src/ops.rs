@@ -52,6 +52,9 @@ pub enum MachineOp {
     },
     /// Remove images, volumes and build cache no container uses.
     PruneDocker,
+    /// Clear leftovers that hold no app's data: package downloads, old
+    /// logs, crash dumps, unused images and build cache.
+    CleanDisk,
     /// Install Docker Engine and its Compose and Buildx plugins from
     /// Docker's own package repository.
     InstallDocker,
@@ -220,6 +223,7 @@ impl Operation {
                 MachineOp::ReadNamedLog { .. } => "log.read",
                 MachineOp::UpdateImage { .. } => "container.update_image",
                 MachineOp::PruneDocker => "docker.prune",
+                MachineOp::CleanDisk => "disk.clean",
                 MachineOp::InstallDocker => "docker.install",
                 MachineOp::CloneReceive { open: true } => "clone.receive",
                 MachineOp::CloneReceive { open: false } => "clone.cleanup",
@@ -300,6 +304,7 @@ impl Operation {
                 MachineOp::ReadNamedLog { path } => path.display().to_string(),
                 MachineOp::UpdateImage { container } => container.clone(),
                 MachineOp::PruneDocker | MachineOp::InstallDocker => "docker".into(),
+                MachineOp::CleanDisk => "disk".into(),
                 MachineOp::CloneSend { host, stop_writers } => {
                     format!("{host}{}", if *stop_writers { " (final)" } else { "" })
                 }
@@ -380,6 +385,7 @@ impl Operation {
                     | MachineOp::WriteTunnel
                     | MachineOp::UpdateImage { .. }
                     | MachineOp::PruneDocker
+                    | MachineOp::CleanDisk
                     | MachineOp::InstallDocker
                     | MachineOp::CloneReceive { .. }
                     | MachineOp::CloneSend { .. }
@@ -408,6 +414,7 @@ impl Operation {
                 | Operation::Machine(MachineOp::Reboot)
                 | Operation::Machine(MachineOp::UpdateImage { .. })
                 | Operation::Machine(MachineOp::PruneDocker)
+                | Operation::Machine(MachineOp::CleanDisk)
                 | Operation::Machine(MachineOp::InstallDocker)
                 | Operation::Machine(MachineOp::CloneReceive { .. })
                 | Operation::Machine(MachineOp::CloneSend { .. })
