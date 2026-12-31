@@ -82,8 +82,12 @@ pub fn plan_volumes(
 }
 
 async fn docker_output(args: &[&str]) -> Result<String, String> {
+    docker_within(args, Duration::from_secs(60)).await
+}
+
+async fn docker_within(args: &[&str], time: Duration) -> Result<String, String> {
     let output = tokio::time::timeout(
-        Duration::from_secs(60),
+        time,
         tokio::process::Command::new("docker")
             .args(args)
             .kill_on_drop(true)
@@ -199,6 +203,87 @@ fn parse_container_volumes(json: &str) -> BTreeMap<String, String> {
         .filter(|m| m.kind == "volume" && !m.name.is_empty())
         .map(|m| (m.destination, m.name))
         .collect()
+}
+
+/// The volumes a container writes to, by name.
+fn parse_written_volumes(json: &str) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Mount {
+        #[serde(rename = "Type")]
+        kind: String,
+        #[serde(rename = "Name", default)]
+        name: String,
+        #[serde(rename = "RW", default = "writes")]
+        writes: bool,
+    }
+    fn writes() -> bool {
+        true
+    }
+
+    serde_json::from_str::<Vec<Mount>>(json.trim())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.kind == "volume" && m.writes && !m.name.is_empty())
+        .map(|m| m.name)
+        .collect()
+}
+
+/// The volumes `name`, running or stopped, writes to.
+pub async fn written_volumes(name: &str) -> Result<Vec<String>, String> {
+    docker_output(&["container", "inspect", "--format", "{{json .Mounts}}", name])
+        .await
+        .map(|out| parse_written_volumes(&out))
+}
+
+/// A container's image and command, for telling what it is.
+pub async fn what_it_runs(name: &str) -> Result<String, String> {
+    docker_output(&[
+        "container",
+        "inspect",
+        "--format",
+        "{{.Config.Image}} {{json .Config.Cmd}}",
+        name,
+    ])
+    .await
+}
+
+/// The app's running containers that write to any of `volumes`. One that
+/// can't be read counts: better stopped for nothing than left writing.
+pub async fn writers(service: &str, volumes: &[String]) -> Result<Vec<String>, Failure> {
+    let mut found: Vec<String> = Vec::new();
+    let app = format!("label={APP_LABEL}={service}");
+    for volume in volumes {
+        let mounted = format!("volume={volume}");
+        let names = docker_output(&[
+            "ps",
+            "--filter",
+            &app,
+            "--filter",
+            &mounted,
+            "--format",
+            "{{.Names}}",
+        ])
+        .await
+        .map_err(|e| {
+            Failure::new(
+                "start",
+                format!("couldn't see what else is using {service}'s data: {e}"),
+            )
+        })?;
+        for name in names.split_whitespace() {
+            if found.iter().any(|n| n == name) {
+                continue;
+            }
+            let writes = written_volumes(name)
+                .await
+                .map(|written| written.contains(volume))
+                .unwrap_or(true);
+            if writes {
+                found.push(name.to_string());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Creates the app's named volume unless it's there already. One that's
@@ -1049,6 +1134,32 @@ pub async fn run(
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
 ) -> Result<(), Failure> {
+    create(
+        run,
+        host_port,
+        container_port,
+        limits,
+        timeout,
+        cancel,
+        progress,
+    )
+    .await?;
+    start_created(run.name, host_port, timeout, cancel, progress).await
+}
+
+/// The first half of `run`: everything but starting it, so nothing it
+/// takes over from has to stop before it's known to be there. Docker takes
+/// the port only when it starts.
+#[allow(clippy::too_many_arguments)]
+pub async fn create(
+    run: &RunSpec<'_>,
+    host_port: u16,
+    container_port: u16,
+    limits: Option<&ResourceLimits>,
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+) -> Result<(), Failure> {
     let args = create_args(run, host_port, container_port, limits)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env = run.client_env();
@@ -1060,40 +1171,47 @@ pub async fn run(
         remove(run.name, progress).await;
         return Err(start_failure(outcome, "docker create", host_port));
     }
-
-    let started = async {
-        if let Some(network) = run.network {
-            connect(
-                run.name,
-                network,
-                Some(&network_alias(run.service)),
-                cancel,
-                progress,
-            )
-            .await?;
-        }
-        let outcome = run_child(
-            "docker",
-            &["start", run.name],
-            None,
-            &[],
-            timeout,
+    if let Some(network) = run.network {
+        let joined = connect(
+            run.name,
+            network,
+            Some(&network_alias(run.service)),
             cancel,
             progress,
-            None,
         )
         .await;
-        if outcome.success() {
-            Ok(())
-        } else {
-            Err(start_failure(outcome, "docker start", host_port))
+        if joined.is_err() {
+            remove(run.name, progress).await;
         }
+        joined?;
     }
+    Ok(())
+}
+
+/// The other half: starts a container `create` made, or removes it.
+pub async fn start_created(
+    name: &str,
+    host_port: u16,
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+) -> Result<(), Failure> {
+    let outcome = run_child(
+        "docker",
+        &["start", name],
+        None,
+        &[],
+        timeout,
+        cancel,
+        progress,
+        None,
+    )
     .await;
-    if started.is_err() {
-        remove(run.name, progress).await;
+    if outcome.success() {
+        return Ok(());
     }
-    started
+    remove(name, progress).await;
+    Err(start_failure(outcome, "docker start", host_port))
 }
 
 async fn connect(
@@ -1338,6 +1456,59 @@ pub async fn start(
         Ok(())
     } else {
         Err(failure_from("start", outcome, "docker start"))
+    }
+}
+
+/// Stops a container, giving it `grace` to write its data out, and returns
+/// only once it has stopped. One that's gone has. Nothing cancels it: a stop
+/// that's cut off carries on in Docker, so it would only look undone.
+pub async fn stop_and_wait(name: &str, grace: Duration) -> Result<(), String> {
+    let secs = grace.as_secs().to_string();
+    let asked = docker_within(
+        &["stop", "-t", &secs, name],
+        grace + Duration::from_secs(30),
+    )
+    .await;
+    match state(name).await {
+        Ok((status, _)) if has_stopped(&status) => Ok(()),
+        Ok((status, _)) => Err(match asked {
+            Err(why) => why,
+            Ok(_) => format!("it's still {status}"),
+        }),
+        Err(why) if is_missing(&why) => Ok(()),
+        Err(why) => Err(why),
+    }
+}
+
+fn has_stopped(status: &str) -> bool {
+    matches!(status, "exited" | "created" | "dead")
+}
+
+/// Whether Docker said there's no such container, rather than nothing.
+fn is_missing(why: &str) -> bool {
+    why.to_ascii_lowercase().contains("no such container")
+}
+
+/// Starts a container that was stopped, or was being stopped a moment ago:
+/// Docker finishes a stop it was asked for, so that's waited for first.
+pub async fn start_again(name: &str, grace: Duration) -> Result<(), String> {
+    stop_and_wait(name, grace).await?;
+    docker_within(&["start", name], Duration::from_secs(120))
+        .await
+        .map(|_| ())
+}
+
+/// Stops (`keep`) or removes a container, and returns only once it isn't
+/// running, or never was.
+pub async fn clear_away(name: &str, keep: bool, grace: Duration) -> Result<(), String> {
+    if keep {
+        return stop_and_wait(name, grace).await;
+    }
+    let _ = docker_output(&["rm", "-f", name]).await;
+    match state(name).await {
+        Ok((status, _)) => Err(format!("{name} is still there ({status})")),
+        Err(why) if is_missing(&why) => Ok(()),
+        Err(why) => Err(why),
     }
 }
 
@@ -2086,6 +2257,34 @@ mod tests {
             Duration::from_secs(1)
         )
         .is_ok());
+    }
+
+    #[test]
+    fn reads_the_volumes_a_container_writes_to() {
+        let json = r#"[
+            {"Type":"volume","Name":"serveros-db-data","Destination":"/data","RW":true},
+            {"Type":"volume","Name":"serveros-db-certs","Destination":"/certs","RW":false},
+            {"Type":"volume","Name":"serveros-db-old","Destination":"/old"},
+            {"Type":"bind","Source":"/srv","Destination":"/srv","RW":true}
+        ]"#;
+        assert_eq!(
+            parse_written_volumes(json),
+            ["serveros-db-data", "serveros-db-old"]
+        );
+        assert!(parse_written_volumes("null").is_empty());
+    }
+
+    #[test]
+    fn a_missing_container_has_stopped_and_an_unreachable_docker_says_nothing() {
+        assert!(is_missing(
+            "Error response from daemon: No such container: serveros-db-a"
+        ));
+        assert!(is_missing("Error: No such container: serveros-db-a"));
+        assert!(!is_missing(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        ));
+        assert!(has_stopped("exited") && has_stopped("created"));
+        assert!(!has_stopped("running") && !has_stopped("restarting") && !has_stopped("paused"));
     }
 
     #[test]

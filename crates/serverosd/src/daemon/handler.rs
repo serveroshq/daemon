@@ -2185,7 +2185,6 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let mut cancel = ctx.cancel.clone();
             let result = app
                 .deployer
-                .proxy()
                 .set_site_options(&service, &options, &mut cancel, &ctx.progress)
                 .await;
             grant.finish(&result.as_ref().map(|_| ()), Some("site options"));

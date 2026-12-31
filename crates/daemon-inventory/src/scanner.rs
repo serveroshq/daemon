@@ -8,7 +8,7 @@ use daemon_protocol::{DiscoveredService, Event, EventKind, InventoryReport, Seve
 use tracing::{debug, warn};
 
 use crate::classify::{self, Findings};
-use crate::{cron, docker, firewall, listeners, systemd, tls, webservers};
+use crate::{background, cron, docker, firewall, listeners, systemd, tls, webservers};
 
 pub struct Scanner {
     pub budget: Duration,
@@ -66,15 +66,16 @@ impl Scanner {
         // Sources whose services are copied from `previous`, by key prefix.
         let mut from_previous = Vec::new();
 
-        lower_priority();
-
         let per_source = self.budget / 4;
         // Docker gets more: on a busy machine with many containers it's
         // the slow one, and a gap in it costs the most.
         let docker_budget = self.budget / 2;
 
         let (found_listeners, processes) = if self.proc_root.join("net/tcp").exists() {
-            listeners::discover(&self.proc_root)
+            let proc_root = self.proc_root.clone();
+            background::run(move || listeners::discover(&proc_root))
+                .await
+                .unwrap_or_default()
         } else {
             warnings.push("no procfs: listeners and processes were not scanned".into());
             (Vec::new(), Default::default())
@@ -139,11 +140,11 @@ impl Scanner {
             }
         };
 
-        let vhosts = tokio::task::spawn_blocking(webservers::discover)
+        let vhosts = background::run(webservers::discover)
             .await
             .unwrap_or_default();
         let cert_paths = webservers::certificate_paths(&vhosts);
-        let certificates = tokio::task::spawn_blocking(move || tls::discover(&cert_paths))
+        let certificates = background::run(move || tls::discover(&cert_paths))
             .await
             .unwrap_or_default();
         let scheduled = cron::discover(per_source)
@@ -247,14 +248,6 @@ fn kept_or_not(why: &str, kept: bool) -> String {
         format!("{why}; its services are from the last scan")
     } else {
         format!("{why}; its services were not scanned")
-    }
-}
-
-fn lower_priority() {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-        libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
     }
 }
 

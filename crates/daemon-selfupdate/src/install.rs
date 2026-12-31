@@ -14,11 +14,14 @@ pub struct Installed {
     pub previous_binary: std::path::PathBuf,
 }
 
+/// `connected` is whether the machine is talking to its panel right now: it
+/// decides what the new release has to do to be kept (see [`Marker`]).
 pub async fn install(
     binary: &Path,
     state_dir: &Path,
     current_version: &str,
     candidate: &Candidate,
+    connected: bool,
     egress_ok: impl Fn(&str) -> bool,
 ) -> Result<Installed, UpdateError> {
     let host = url::host(&candidate.url)
@@ -63,6 +66,8 @@ pub async fn install(
         to: candidate.version.clone(),
         installed_at: time::OffsetDateTime::now_utc().unix_timestamp(),
         attempts: 0,
+        was_connected: connected,
+        trouble: None,
     }
     .write(state_dir)?;
 

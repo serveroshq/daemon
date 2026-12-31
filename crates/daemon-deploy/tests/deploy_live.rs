@@ -502,3 +502,303 @@ async fn a_deploy_with_no_domains_takes_its_old_site_off_on_a_real_docker() {
     rolled.unwrap_or_else(|f| panic!("{f:?}\n{log}"));
     assert!(!site.exists(), "the rollback left the old site\n{log}");
 }
+
+fn deployer(dir: &tempfile::TempDir, state: &Arc<State>) -> Deployer {
+    Deployer {
+        paths: Paths::under(dir.path()),
+        state: Arc::clone(state),
+        proxy: std::sync::RwLock::new(Proxy::default()),
+        build_limits: BuildLimits {
+            cpu_percent: 200,
+            memory_mb: 2048,
+        },
+    }
+}
+
+fn status(container: &str) -> String {
+    docker(&["inspect", "--format", "{{.State.Status}}", container])
+}
+
+fn running(service: &str) -> Vec<String> {
+    let label = format!("label=com.serveros.app={service}");
+    docker(&["ps", "--filter", &label, "--format", "{{.Names}}"])
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+}
+
+/// Postgres from an image, as the panel sends it: the volume is only the
+/// one the image declares.
+fn postgres(service: &str, commit: &str) -> DeploySpec {
+    let mut spec: DeploySpec = serde_json::from_value(serde_json::json!({
+        "service": service,
+        "commit": commit,
+        "build": {"method": "image", "image": "postgres:17-alpine"},
+        "port": 5432,
+        "env": {"POSTGRES_PASSWORD": "s3cret-value"},
+    }))
+    .unwrap();
+    spec.snapshot_before = false;
+    spec
+}
+
+fn psql(container: &str, sql: &str) -> Option<String> {
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            container,
+            "psql",
+            "-U",
+            "postgres",
+            "-h",
+            "127.0.0.1",
+            "-qtAc",
+            sql,
+        ])
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Saves numbered rows to whichever of the app's containers takes them,
+/// without stopping, and counts the ones the database said were saved.
+struct Writer {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    most_at_once: Arc<std::sync::atomic::AtomicUsize>,
+    saved: std::thread::JoinHandle<Vec<u64>>,
+}
+
+impl Writer {
+    fn start(service: &str) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let most_at_once = Arc::new(AtomicUsize::new(0));
+        let (stopping, most, service) = (
+            Arc::clone(&stop),
+            Arc::clone(&most_at_once),
+            service.to_string(),
+        );
+        let saved = std::thread::spawn(move || {
+            let mut saved = Vec::new();
+            let mut n = 0u64;
+            while !stopping.load(Ordering::SeqCst) {
+                let up = running(&service);
+                most.fetch_max(up.len(), Ordering::SeqCst);
+                for container in up {
+                    n += 1;
+                    if psql(&container, &format!("insert into orders values ({n})")).is_some() {
+                        saved.push(n);
+                    }
+                }
+            }
+            saved
+        });
+        Self {
+            stop,
+            most_at_once,
+            saved,
+        }
+    }
+
+    fn finish(self) -> (Vec<u64>, usize) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let saved = self.saved.join().unwrap();
+        (
+            saved,
+            self.most_at_once.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+}
+
+fn rows(container: &str) -> Vec<u64> {
+    psql(container, "select id from orders order by id")
+        .expect("the database answers")
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_database_keeps_every_row_through_a_redeploy_and_a_rollback_on_a_real_docker() {
+    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+        return;
+    }
+    let service = format!("sos-live-db-{}", std::process::id());
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(State::in_memory().unwrap());
+    let deployer = deployer(&dir, &state);
+    let _cleanup = Cleanup {
+        service: service.clone(),
+        network: format!("{service}-net"),
+    };
+
+    let (ctx, _c) = context(&state);
+    let first = deployer
+        .deploy(&ctx, &postgres(&service, &"a".repeat(40)))
+        .await
+        .unwrap_or_else(|f| panic!("{f:?}\n{}", log_of(&state, &ctx)));
+    assert_eq!(first.restart_note, None, "nothing ran before it");
+    psql(
+        &first.container,
+        "create table orders (id bigint primary key)",
+    )
+    .unwrap();
+
+    // Deployed again while rows are being saved.
+    let writer = Writer::start(&service);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (ctx, _c) = context(&state);
+    let second = deployer
+        .deploy(&ctx, &postgres(&service, &"b".repeat(40)))
+        .await
+        .unwrap_or_else(|f| panic!("{f:?}\n{}", log_of(&state, &ctx)));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (mut saved, at_once) = writer.finish();
+    println!("{}\n{} rows saved", log_of(&state, &ctx), saved.len());
+    assert!(saved.len() > 10, "{saved:?}");
+    assert_eq!(at_once, 1, "two databases ran on one volume");
+    assert_eq!(rows(&second.container), saved);
+    assert_eq!(second.port, first.port, "it's still where it was");
+    let note = second.restart_note.expect("it says it was down");
+    assert!(
+        note.contains("was stopped before the new one started"),
+        "{note}"
+    );
+    assert_eq!(status(&first.container), "exited");
+
+    // And back again.
+    let writer = Writer::start(&service);
+    // Numbered on from the rows there are.
+    let (ctx, _c) = context(&state);
+    psql(&second.container, "truncate orders").unwrap();
+    let back = deployer
+        .rollback(&ctx, &service, Some("aaaaaaa"), &[])
+        .await
+        .unwrap_or_else(|f| panic!("{f:?}\n{}", log_of(&state, &ctx)));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (after, at_once) = writer.finish();
+    assert_eq!(at_once, 1, "two databases ran on one volume");
+    let kept = rows(&back.container);
+    // Rows from before the table was emptied are gone, as asked.
+    saved = after.into_iter().filter(|n| *n >= kept[0]).collect();
+    assert_eq!(kept, saved);
+    assert!(back.restart_note.is_some());
+    assert_eq!(status(&second.container), "exited");
+    assert!(!deployer.handovers_left());
+}
+
+/// An app that writes to its volume and only starts when told to.
+fn keeper(service: &str, commit: &str, starts: bool) -> DeploySpec {
+    let dockerfile = format!(
+        "FROM busybox:1.36
+VOLUME [\"/data\"]
+CMD [\"sh\", \"-c\", \"echo {commit} >> /data/log; {}\"]
+",
+        if starts {
+            "trap 'exit 0' TERM; while :; do sleep 1; done"
+        } else {
+            "exit 1"
+        }
+    );
+    let mut spec: DeploySpec = serde_json::from_value(serde_json::json!({
+        "service": service,
+        "commit": commit,
+        "files": {"Dockerfile": dockerfile},
+    }))
+    .unwrap();
+    spec.snapshot_before = false;
+    spec
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn an_app_stopped_for_a_deploy_comes_back_when_it_fails_on_a_real_docker() {
+    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+        return;
+    }
+    let service = format!("sos-live-keep-{}", std::process::id());
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(State::in_memory().unwrap());
+    let deployer = Arc::new(deployer(&dir, &state));
+    let _cleanup = Cleanup {
+        service: service.clone(),
+        network: format!("{service}-net"),
+    };
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let (ctx, _c) = context(&state);
+    let live = deployer
+        .deploy(&ctx, &keeper(&service, &a, true))
+        .await
+        .unwrap_or_else(|f| panic!("{f:?}\n{}", log_of(&state, &ctx)));
+
+    // The new release crashes.
+    let (ctx, _c) = context(&state);
+    deployer
+        .deploy(&ctx, &keeper(&service, &b, false))
+        .await
+        .unwrap_err();
+    let log = log_of(&state, &ctx);
+    assert_eq!(running(&service), [live.container.as_str()], "{log}");
+    assert!(log.contains("stopping the live one"), "{log}");
+    assert!(log.contains("is still live on release aaaaaaa"), "{log}");
+    assert!(!deployer.handovers_left());
+
+    // The deploy is cancelled once the live one has been stopped.
+    let (ctx, cancel) = context(&state);
+    let (deploying, spec, name) = (
+        Arc::clone(&deployer),
+        keeper(&service, &b, true),
+        live.container.clone(),
+    );
+    let deploy = tokio::spawn(async move { deploying.deploy(&ctx, &spec).await });
+    while status(&name) != "exited" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cancel.send(true).unwrap();
+    deploy.await.unwrap().unwrap_err();
+    assert_eq!(running(&service), [live.container.as_str()]);
+    assert!(!deployer.handovers_left());
+
+    // The job runner gives up on it: the deploy is dropped where it stands.
+    let (ctx, _c) = context(&state);
+    let (deploying, spec) = (Arc::clone(&deployer), keeper(&service, &b, true));
+    let deploy = tokio::spawn(async move { deploying.deploy(&ctx, &spec).await });
+    while status(&live.container) != "exited" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    deploy.abort();
+    let _ = deploy.await;
+    for _ in 0..200 {
+        if running(&service) == [live.container.as_str()] && !deployer.handovers_left() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(running(&service), [live.container.as_str()]);
+    assert!(!deployer.handovers_left());
+
+    // The machine loses power between the two: only state.db remembers.
+    let next = format!("serveros-{service}-{}", &b[..12]);
+    docker(&["stop", "-t", "1", &live.container]);
+    docker(&["run", "-d", "--name", &next, "busybox:1.36", "sleep", "600"]);
+    let record = serde_json::json!({"stopped": [live.container], "next": next});
+    state
+        .kv_set(&format!("handover.{service}"), &record.to_string())
+        .unwrap();
+    assert_eq!(deployer.finish_handovers().await, [service.as_str()]);
+    assert_eq!(running(&service), [live.container.as_str()]);
+    assert_eq!(status(&next), "", "the one taking over was removed");
+    assert!(!deployer.handovers_left());
+
+    // Set to overlap, it never stops first.
+    let (ctx, _c) = context(&state);
+    let mut both = keeper(&service, &b, true);
+    both.overlap = true;
+    let result = deployer.deploy(&ctx, &both).await.unwrap();
+    let log = log_of(&state, &ctx);
+    assert_eq!(result.restart_note, None);
+    assert!(!log.contains("stopping the live one"), "{log}");
+}

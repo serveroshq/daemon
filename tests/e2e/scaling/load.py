@@ -12,7 +12,7 @@ browsers and curl do for a GET that never got an answer. Those are counted
 apart, as `retried`; a request on a new connection is never retried.
 Writes a JSON summary when it stops.
 
-    load.py HOST OUT STOPFILE [WORKERS]
+    load.py HOST OUT STOPFILE [WORKERS] [PATH]
 """
 import http.client
 import json
@@ -24,6 +24,7 @@ from collections import Counter
 
 host, out, stop = sys.argv[1], sys.argv[2], sys.argv[3]
 workers = int(sys.argv[4]) if len(sys.argv) > 4 else 16
+path = sys.argv[5] if len(sys.argv) > 5 else "/"
 
 lock = threading.Lock()
 statuses = Counter()
@@ -36,7 +37,7 @@ started = time.time()
 
 
 def send(conn):
-    conn.request("GET", "/", headers={"Host": host})
+    conn.request("GET", path, headers={"Host": host})
     return conn.getresponse()
 
 

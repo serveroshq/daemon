@@ -104,6 +104,12 @@ impl Handler for DeployHandler {
                             .map(|r| value(serde_json::to_value(r)))
                     }
                 }
+                Job::SiteOptions { service, options } => {
+                    let mut cancel = ctx.cancel.clone();
+                    deployer
+                        .set_site_options(&service, &options, &mut cancel, &ctx.progress)
+                        .await
+                }
                 Job::Retire { service, rollback } => deployer
                     .retire(&ctx, &service, rollback)
                     .await

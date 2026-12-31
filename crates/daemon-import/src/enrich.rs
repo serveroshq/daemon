@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daemon_inventory::exec;
 use daemon_protocol::{DiscoveredService, ServiceKind, ServiceManager};
@@ -124,12 +124,19 @@ pub struct DataDirInfo {
     pub separate_mount: bool,
 }
 
-pub fn data_dir_info(path: &Path, mounts: &[PathBuf], max_entries: usize) -> Option<DataDirInfo> {
+/// The size is what `max_entries` files and the time until `deadline` got
+/// to: a huge data folder on a slow disk doesn't hold up the scan.
+pub fn data_dir_info(
+    path: &Path,
+    mounts: &[PathBuf],
+    max_entries: usize,
+    deadline: Instant,
+) -> Option<DataDirInfo> {
     if !path.is_dir() {
         return None;
     }
 
-    let bytes = dir_size(path, max_entries);
+    let bytes = dir_size(path, max_entries, deadline);
     let mount = mounts
         .iter()
         .filter(|m| path.starts_with(m))
@@ -145,7 +152,7 @@ pub fn data_dir_info(path: &Path, mounts: &[PathBuf], max_entries: usize) -> Opt
     })
 }
 
-fn dir_size(path: &Path, max_entries: usize) -> u64 {
+fn dir_size(path: &Path, max_entries: usize, deadline: Instant) -> u64 {
     let mut total = 0u64;
     let mut seen = 0usize;
     let mut stack = vec![path.to_path_buf()];
@@ -157,7 +164,7 @@ fn dir_size(path: &Path, max_entries: usize) -> u64 {
 
         for entry in entries.flatten() {
             seen += 1;
-            if seen > max_entries {
+            if seen > max_entries || (seen.is_multiple_of(256) && Instant::now() >= deadline) {
                 return total;
             }
 
@@ -353,13 +360,31 @@ mod tests {
         std::fs::write(data.join("base/1"), vec![0u8; 1000]).unwrap();
         std::fs::write(data.join("base/2"), vec![0u8; 500]).unwrap();
 
-        let info =
-            data_dir_info(&data, &[PathBuf::from("/"), dir.path().to_path_buf()], 100).unwrap();
+        let soon = Instant::now() + Duration::from_secs(30);
+        let info = data_dir_info(
+            &data,
+            &[PathBuf::from("/"), dir.path().to_path_buf()],
+            100,
+            soon,
+        )
+        .unwrap();
 
         assert_eq!(info.bytes, 1500);
         assert!(info.separate_mount);
         assert_eq!(info.mount, dir.path());
-        assert!(data_dir_info(&data.join("missing"), &[], 100).is_none());
+        assert!(data_dir_info(&data.join("missing"), &[], 100, soon).is_none());
+    }
+
+    #[test]
+    fn a_data_dir_past_its_deadline_is_counted_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..600 {
+            std::fs::write(dir.path().join(n.to_string()), b"x").unwrap();
+        }
+
+        let late = data_dir_info(dir.path(), &[], 200_000, Instant::now()).unwrap();
+
+        assert!(late.bytes < 600, "counted {} files", late.bytes);
     }
 
     #[test]

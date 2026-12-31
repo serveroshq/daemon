@@ -107,6 +107,18 @@ fn main() {
     let reports =
         error_reports::init_switchable("serverosd", BuildInfo::current().version, &file, &tags);
     let is_run = matches!(cli.command, Command::Run);
+    let config_file = paths.config_file();
+    let run_dir = paths.run_dir.clone();
+    let trial = daemon_selfupdate::RollbackGuard {
+        binary: paths.binary.clone(),
+        state_dir: paths.state_dir.clone(),
+    };
+    if matches!(
+        cli.command,
+        Command::Status { .. } | Command::Inventory { .. } | Command::Doctor | Command::Version
+    ) {
+        quiet_on_closed_pipe();
+    }
 
     let result = match cli.command {
         Command::Run => daemon::run(paths),
@@ -134,13 +146,28 @@ fn main() {
 
     if let Err(e) = result {
         // The daemon stopping on an error is worth a report; a CLI command
-        // refusing (not root, not enrolled) is not.
+        // refusing (not root, not enrolled) is not, and nor is the service
+        // on a machine that isn't enrolled. systemd starts it again every few
+        // seconds, so the same error is reported once a day.
+        let reason = format!("serverosd run stopped: {e:#}");
         if is_run {
-            error_reports::capture_error(&format!("serverosd run stopped: {e:#}"));
+            trial.trouble(&reason);
+        }
+        if is_run && config_file.exists() && error_reports::due(&run_dir, &reason) {
+            error_reports::capture_error(&reason);
         }
         eprintln!("serverosd: {e:#}");
         error_reports::flush(std::time::Duration::from_secs(2));
         std::process::exit(1);
+    }
+}
+
+/// `serverosd status | head` ends quietly, like any other command, once
+/// `head` has what it wants. Only for commands that just print.
+fn quiet_on_closed_pipe() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 }
 

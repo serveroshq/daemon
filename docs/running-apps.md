@@ -37,6 +37,8 @@ are optional.
 4. **Prepare**: work out the port, make the volumes and the network.
 5. **Release command**, if there is one, in a throwaway container.
 6. **Start** the new release beside the live one, on a port of its own.
+   When both would write to the same volume, the live one is stopped first
+   (see [data in volumes](#data-in-volumes)).
 7. **Health check** the new release.
 8. **Proxy**: point the app's domains at the new release.
 9. **Verify**: check it again, now that it's serving.
@@ -172,6 +174,32 @@ serving. Use it for migrations.
 still succeeds.
 
 Images without `sh` can't run either; the failure says so.
+
+## Data in volumes
+
+Two releases of an app don't write to one volume at the same time. Two
+database servers on the same files lose what's saved to the older one, and
+nothing says so. So when the app writes to a volume, its own or one the
+image declares with `VOLUME`, a deploy:
+
+1. makes the new container, so what can fail does so before anything stops;
+2. stops the live release and waits for it to write its data out (30
+   seconds, or two minutes for a database, before Docker kills it);
+3. starts the new one on the port the live one had.
+
+The app is down for as long as the new release takes to start. The job's
+`restart_note` and its log say for how long. If the new release fails, is
+cancelled or runs out of time, it's removed and the old one is started
+again. That also happens when the daemon was stopped partway: it does so
+as it starts. A rollback works the same way.
+
+An app that's safe to run twice on the same files, like a website that
+keeps uploads in a volume, can keep serving instead: set `overlap`. It's
+kept from the app's last deploy, so a rollback overlaps too. Volumes
+mounted read-only, and ones confirmed as `shared_storage`, never stop it.
+
+Daemons before 0.1.1-pre.70 always ran both. There, stop a database before
+you deploy it again.
 
 ## When a deploy fails
 

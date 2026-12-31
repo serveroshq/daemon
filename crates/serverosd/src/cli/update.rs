@@ -78,6 +78,8 @@ pub fn run(paths: Paths, to: Option<String>, check_only: bool) -> anyhow::Result
         &paths.state_dir,
         current,
         &candidate,
+        // This command can't tell, so the new release has to reach the panel.
+        true,
         |host| config.updates.permits_host(&config.panel.host, host),
     ))?;
 

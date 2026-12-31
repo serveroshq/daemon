@@ -163,7 +163,11 @@ async fn discovery(app: Arc<App>) {
             continue;
         }
 
-        match app.importer.scan().await {
+        match app
+            .supervisor
+            .during_up_to("discovery", SCAN_LIMIT, app.importer.scan())
+            .await
+        {
             Ok((report, events)) => {
                 app.sync_adopted();
                 app.add_mount_roots(&report);
@@ -175,7 +179,13 @@ async fn discovery(app: Arc<App>) {
             Err(e) => warn!(error = %e, "discovery scan failed"),
         }
 
-        let mut fresh = daemon_telemetry::gather_facts();
+        // It asks the disks and the provider's metadata service, which can
+        // each be slow to answer: not on a thread the other workers share.
+        let Ok(mut fresh) = tokio::task::spawn_blocking(daemon_telemetry::gather_facts).await
+        else {
+            app.supervisor.idle("discovery", interval).await;
+            continue;
+        };
         // The security watch keeps its own part up to date.
         fresh.security = app.facts.read().unwrap().security.clone();
         let changed = *app.facts.read().unwrap() != fresh;
@@ -190,6 +200,10 @@ async fn discovery(app: Arc<App>) {
         }
     }
 }
+
+/// How long one scan may take before the watchdog treats it as stuck. Each
+/// part has its own, shorter, budget.
+const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// How often discovery, while off, checks whether it's been turned on
 /// (the panel also wakes it straight away).
@@ -229,6 +243,10 @@ pub(super) async fn refresh_security(app: &Arc<App>) {
     app.send(Outbound::Facts(fresh)).await;
 }
 
+/// How long a new release has to run to be kept on a machine that wasn't
+/// connected to its panel when it was installed.
+const SETTLED_AFTER: Duration = Duration::from_secs(5 * 60);
+
 async fn self_health(app: Arc<App>) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     let mut last_events: Option<i64> = None;
@@ -237,6 +255,12 @@ async fn self_health(app: Arc<App>) {
         tick.tick().await;
         let rss = daemon_supervisor::own_rss().unwrap_or(0);
 
+        if app.on_trial.is_some() && app.uptime_secs() >= SETTLED_AFTER.as_secs() {
+            if let Some(marker) = app.guard.confirm_unconnected() {
+                info!(from = %marker.from, to = %marker.to, "kept the new release: it runs, and the panel was out of reach before it too");
+            }
+        }
+
         match app.supervisor.assess(rss) {
             daemon_supervisor::Verdict::Fine => {}
             daemon_supervisor::Verdict::RestartWorker(name) => warn!(
@@ -244,7 +268,14 @@ async fn self_health(app: Arc<App>) {
                 "worker stalled; it will be restarted with the process on the next health strike"
             ),
             daemon_supervisor::Verdict::RestartProcess(reason) => {
-                error!(reason, "restarting the daemon (systemd brings it back); customer services are unaffected");
+                app.guard.trouble(&reason);
+                // Once a day is enough to know about a machine that keeps
+                // doing this; its journal has every one.
+                if daemon_core::error_reports::due(&app.paths.run_dir, "self-restart") {
+                    error!(reason, "restarting the daemon (systemd brings it back); customer services are unaffected");
+                } else {
+                    warn!(reason, "restarting the daemon (systemd brings it back); customer services are unaffected");
+                }
                 app.raise(Event {
                     kind: EventKind::DaemonRestarted,
                     severity: Severity::Warning,
@@ -304,6 +335,7 @@ async fn updates(app: Arc<App>) {
             note: None,
         });
 
+        let connected = app.status.read().unwrap().connected;
         // A download on a slow line takes minutes (it has ten of its own):
         // the heartbeat goes on, or the daemon would restart mid-download
         // and never finish updating.
@@ -312,6 +344,7 @@ async fn updates(app: Arc<App>) {
             &app.paths.state_dir,
             app.build.version,
             &candidate,
+            connected,
             |host| updates.permits_host(&panel_host, host),
         );
         match app.supervisor.during("updates", installing).await {

@@ -1,12 +1,12 @@
 //! The switches on an app's site: a maintenance page, a password in front
-//! of it and redirects. Kept beside the site files, one JSON file per app,
+//! of it, redirects, and paths other apps answer. Kept beside the site files, one JSON file per app,
 //! so every proxy writes them the same way and they outlive deploys, proxy
 //! switches and tunnels.
 
 use std::path::{Path, PathBuf};
 
 use daemon_jobs::Failure;
-pub use daemon_protocol::{BasicAuth, PathRedirect, SiteOptions};
+pub use daemon_protocol::{BasicAuth, PathRedirect, PathRoute, SiteOptions};
 
 /// Where each app's switches are kept, by the stem of its site file.
 pub const SITES_DIR: &str = "/var/lib/serveros/sites";
@@ -19,6 +19,7 @@ pub const MAINTENANCE_PORT: u16 = 47020;
 
 const MAX_HTML: usize = 256 * 1024;
 const MAX_REDIRECTS: usize = 50;
+const MAX_PATHS: usize = 20;
 
 fn bad(message: impl Into<String>) -> Failure {
     Failure::new("site_options", message)
@@ -73,6 +74,31 @@ pub fn validate(options: &SiteOptions) -> Result<(), Failure> {
             return Err(bad(format!("{} is redirected twice", redirect.from)));
         }
         seen.push(&redirect.from);
+    }
+
+    if options.paths.len() > MAX_PATHS {
+        return Err(bad(format!("at most {MAX_PATHS} paths to other apps")));
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for route in &options.paths {
+        // Checked with its slash, so the folder certificates need can't be
+        // sent to an app by naming the folder itself.
+        if route.path.ends_with('/')
+            || !path_ok(&route.path)
+            || !path_ok(&format!("{}/x", route.path))
+        {
+            return Err(bad(format!(
+                "{:?} isn't a path to send to an app: start it with /, leave off the last / and use letters, numbers and - . _ ~ /",
+                route.path
+            )));
+        }
+        if route.app.trim().is_empty() {
+            return Err(bad(format!("{} has no app to go to", route.path)));
+        }
+        if seen.contains(&route.path.as_str()) {
+            return Err(bad(format!("{} goes to two apps", route.path)));
+        }
+        seen.push(&route.path);
     }
 
     Ok(())
@@ -173,6 +199,30 @@ pub fn load(dir: &Path, stem: &str) -> SiteOptions {
         .unwrap_or_default()
 }
 
+/// Every app's switches kept here, by the stem of its site file.
+pub fn all(dir: &Path) -> Vec<(String, SiteOptions)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stems: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".json")
+                .map(str::to_string)
+        })
+        .collect();
+    stems.sort();
+    stems
+        .into_iter()
+        .map(|stem| {
+            let options = load(dir, &stem);
+            (stem, options)
+        })
+        .collect()
+}
+
 /// Keeps an app's switches, root-only. All off removes the file.
 pub fn save(dir: &Path, stem: &str, options: &SiteOptions) -> std::io::Result<()> {
     let path = file(dir, stem);
@@ -241,6 +291,50 @@ mod tests {
         }
     }
 
+    fn route(path: &str, app: &str) -> PathRoute {
+        PathRoute {
+            path: path.into(),
+            app: app.into(),
+            strip: false,
+            port: None,
+        }
+    }
+
+    #[test]
+    fn a_path_for_another_app_is_a_plain_one_and_goes_to_one_app() {
+        for path in [
+            "",
+            "/",
+            "docs",
+            "/docs/",
+            "/do cs",
+            "/docs*",
+            "/docs`",
+            "/docs{x}",
+            "/docs$1",
+            "/../etc",
+            "/a//b",
+            "/.well-known/acme-challenge",
+            "/.well-known/acme-challenge/x",
+        ] {
+            let options = SiteOptions {
+                paths: vec![route(path, "wiki")],
+                ..Default::default()
+            };
+            assert!(validate(&options).is_err(), "{path:?} got through");
+        }
+        for paths in [
+            vec![route("/docs", " ")],
+            vec![route("/docs", "wiki"), route("/docs", "api")],
+        ] {
+            let options = SiteOptions {
+                paths,
+                ..Default::default()
+            };
+            assert!(validate(&options).is_err());
+        }
+    }
+
     #[test]
     fn plain_switches_pass() {
         let options = SiteOptions {
@@ -255,6 +349,7 @@ mod tests {
                 redirect("/old-pricing", "/pricing"),
                 redirect("/docs", "https://docs.acme.io/start?ref=site"),
             ],
+            paths: vec![route("/app-2", "wiki"), route("/app-2/api", "api")],
         };
         assert!(validate(&options).is_ok());
     }

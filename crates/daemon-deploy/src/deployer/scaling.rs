@@ -1516,7 +1516,7 @@ fn valid_compose_service(name: &str) -> bool {
 
 /// Whether a Compose service looks like a database or other data store, by
 /// its name or a word of it (`db`, `app-redis`, `primary_mysql`).
-fn is_database_service(name: &str) -> bool {
+pub(super) fn is_database_service(name: &str) -> bool {
     const STORES: &[&str] = &[
         "postgres",
         "postgresql",

@@ -1,5 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use daemon_inventory::Scanner;
 use daemon_protocol::{DiscoveredService, Event, InventoryReport, ServiceOrigin};
@@ -12,6 +13,9 @@ use tracing::info;
 use crate::enrich::{self, DataDirInfo};
 use crate::history::History;
 use crate::{ImportError, Result};
+
+/// How long one scan spends adding up data folders, all services together.
+const SIZING_BUDGET: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportOutcome {
@@ -51,8 +55,9 @@ impl Importer {
                 .map(|m| (m.key.clone(), m))
                 .collect();
 
+        let sizing_until = Instant::now() + SIZING_BUDGET;
         for service in report.services.iter_mut() {
-            self.enrich(service, &owners).await;
+            self.enrich(service, &owners, sizing_until).await;
 
             if let Some(managed) = managed.get(&service.key) {
                 service.details.insert("managed".into(), "true".into());
@@ -97,6 +102,7 @@ impl Importer {
         &self,
         service: &mut DiscoveredService,
         owners: &std::collections::BTreeMap<u16, String>,
+        sizing_until: Instant,
     ) {
         if service.version.is_none() {
             service.version = enrich::detect_version(service).await;
@@ -107,10 +113,17 @@ impl Importer {
             service.config_paths = configs.iter().map(|p| p.display().to_string()).collect();
         }
 
-        let data = service
-            .data_dir
-            .as_deref()
-            .and_then(|d| enrich::data_dir_info(std::path::Path::new(d), &self.mounts, 200_000));
+        let data = match service.data_dir.clone() {
+            Some(dir) => {
+                let mounts = self.mounts.clone();
+                daemon_inventory::background::run(move || {
+                    enrich::data_dir_info(Path::new(&dir), &mounts, 200_000, sizing_until)
+                })
+                .await
+                .flatten()
+            }
+            None => None,
+        };
 
         if let Some(data) = &data {
             service

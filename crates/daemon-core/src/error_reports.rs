@@ -219,7 +219,7 @@ pub fn init(program: &str, version: &str, decision: &Decision, tags: &[(&str, &s
     options.max_breadcrumbs = 30;
     options.user_agent = format!("{program}/{version}").into();
     options.before_send = Some(Arc::new(|event| {
-        if !SENDING.load(Ordering::SeqCst) || !within_budget(&event) {
+        if !SENDING.load(Ordering::SeqCst) || closed_pipe(&event) || !within_budget(&event) {
             return None;
         }
         Some(scrub_event(event))
@@ -273,6 +273,53 @@ pub fn environment() -> &'static str {
 /// Reports one error-level event, scrubbed like the rest. Returns its id.
 pub fn capture_error(message: &str) -> String {
     sentry::capture_message(message, Level::Error).to_string()
+}
+
+/// Whether a repeating problem should be reported again: once a day for
+/// each `key`. Kept in `dir` (on tmpfs), not in memory, since the process
+/// that hits it is often the one being restarted.
+pub fn due(dir: &Path, key: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    due_at(dir, key, now)
+}
+
+fn due_at(dir: &Path, key: &str, now: u64) -> bool {
+    let file = dir.join("reported.json");
+    let mut seen: BTreeMap<String, u64> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    seen.retain(|_, at| now.saturating_sub(*at) < 86_400 && *at <= now);
+    // Hashed: an error can quote a line of someone's config.
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        key.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
+    if seen.contains_key(&key) {
+        return false;
+    }
+    seen.insert(key, now);
+
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(json) = serde_json::to_string(&seen) {
+        let _ = std::fs::write(&file, json);
+    }
+    true
+}
+
+/// A command whose output was closed early (`serverosd status | head`).
+/// Rust panics on it; there's nothing to fix.
+fn closed_pipe(event: &Event<'static>) -> bool {
+    event.exception.values.iter().any(|e| {
+        e.value
+            .as_deref()
+            .is_some_and(|v| v.contains("failed printing to std") && v.contains("Broken pipe"))
+    })
 }
 
 /// Whether reports were started in this process.
@@ -650,6 +697,36 @@ mod tests {
     }
 
     const DSN: &str = "https://public@o1.ingest.sentry.io/1";
+
+    #[test]
+    fn a_repeating_problem_is_due_once_a_day_even_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("run");
+
+        assert!(due_at(&dir, "stalled", 1_000));
+        assert!(!due_at(&dir, "stalled", 1_005));
+        assert!(due_at(&dir, "disk", 1_005), "each problem on its own");
+        assert!(due_at(&dir, "stalled", 1_000 + 86_400));
+        assert!(!due_at(&dir, "stalled", 1_001 + 86_400));
+    }
+
+    #[test]
+    fn a_closed_pipe_is_not_a_crash() {
+        let panic = |value: &str| Event {
+            exception: vec![sentry::protocol::Exception {
+                ty: "panic".into(),
+                value: Some(value.into()),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+
+        assert!(closed_pipe(&panic(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        )));
+        assert!(!closed_pipe(&panic("index out of bounds")));
+    }
 
     #[test]
     fn off_switches_win_and_no_dsn_means_off() {

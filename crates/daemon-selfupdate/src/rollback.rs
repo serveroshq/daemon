@@ -12,6 +12,19 @@ pub struct Marker {
     pub to: String,
     pub installed_at: i64,
     pub attempts: u32,
+    /// Whether the machine was talking to its panel when it installed this.
+    /// If it wasn't (the panel removed it, or is down), the new release
+    /// can't be expected to either, so running is enough to keep it.
+    /// Updates installed by older releases don't say: assume it was.
+    #[serde(default = "yes")]
+    pub was_connected: bool,
+    /// The last thing that went wrong on this release's trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trouble: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Marker {
@@ -48,6 +61,7 @@ pub enum BootDecision {
     RolledBack {
         from: String,
         to: String,
+        trouble: Option<String>,
     },
 }
 
@@ -80,6 +94,7 @@ impl RollbackGuard {
                     BootDecision::RolledBack {
                         from: marker.from,
                         to: marker.to,
+                        trouble: marker.trouble,
                     }
                 }
                 Err(e) => {
@@ -109,6 +124,24 @@ impl RollbackGuard {
         Marker::clear(&self.state_dir);
         info!(from = %marker.from, to = %marker.to, "update confirmed");
         Some(marker)
+    }
+
+    /// Confirms a release that has kept running on a machine that wasn't
+    /// connected when it was installed. Leaves any other trial alone.
+    pub fn confirm_unconnected(&self) -> Option<Marker> {
+        let marker = Marker::read(&self.state_dir)?;
+        if marker.was_connected {
+            return None;
+        }
+        self.confirm()
+    }
+
+    /// Remembers what went wrong during a trial, so a rollback can say why.
+    pub fn trouble(&self, what: &str) {
+        if let Some(mut marker) = Marker::read(&self.state_dir) {
+            marker.trouble = Some(what.chars().take(300).collect());
+            let _ = marker.write(&self.state_dir);
+        }
     }
 
     fn restore_previous(&self) -> std::io::Result<()> {
@@ -156,9 +189,13 @@ mod tests {
             to: "1.1.0".into(),
             installed_at: 0,
             attempts: 0,
+            was_connected: true,
+            trouble: None,
         }
         .write(dir.path())
         .unwrap();
+
+        guard.trouble("state.db: disk I/O error");
 
         for attempt in 1..=MAX_ATTEMPTS {
             assert_eq!(
@@ -175,7 +212,8 @@ mod tests {
             guard.on_boot("1.1.0"),
             BootDecision::RolledBack {
                 from: "1.0.0".into(),
-                to: "1.1.0".into()
+                to: "1.1.0".into(),
+                trouble: Some("state.db: disk I/O error".into()),
             }
         );
         assert_eq!(std::fs::read(&guard.binary).unwrap(), b"old");
@@ -192,6 +230,8 @@ mod tests {
             to: "1.1.0".into(),
             installed_at: 0,
             attempts: 0,
+            was_connected: true,
+            trouble: None,
         }
         .write(dir.path())
         .unwrap();
@@ -205,6 +245,41 @@ mod tests {
     }
 
     #[test]
+    fn running_is_enough_only_when_the_panel_was_already_out_of_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard(dir.path());
+        let mut marker = Marker {
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            installed_at: 0,
+            attempts: 1,
+            was_connected: true,
+            trouble: None,
+        };
+
+        marker.write(dir.path()).unwrap();
+        assert!(guard.confirm_unconnected().is_none());
+        assert!(Marker::read(dir.path()).is_some(), "still on trial");
+
+        marker.was_connected = false;
+        marker.write(dir.path()).unwrap();
+        assert_eq!(guard.confirm_unconnected().unwrap().to, "1.1.0");
+        assert_eq!(guard.on_boot("1.1.0"), BootDecision::Normal);
+    }
+
+    #[test]
+    fn a_marker_from_an_older_release_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            Marker::path(dir.path()),
+            r#"{"from":"1.0.0","to":"1.1.0","installed_at":0,"attempts":0}"#,
+        )
+        .unwrap();
+
+        assert!(Marker::read(dir.path()).unwrap().was_connected);
+    }
+
+    #[test]
     fn the_old_binary_running_again_clears_a_stale_marker() {
         let dir = tempfile::tempdir().unwrap();
         let guard = guard(dir.path());
@@ -213,6 +288,8 @@ mod tests {
             to: "1.1.0".into(),
             installed_at: 0,
             attempts: 2,
+            was_connected: true,
+            trouble: None,
         }
         .write(dir.path())
         .unwrap();

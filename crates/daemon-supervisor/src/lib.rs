@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -68,6 +69,42 @@ impl Supervisor {
         }
     }
 
+    /// Like [`Self::during`], for a step that can't promise to end: past
+    /// `limit` the heartbeat stops and the watchdog takes over, as for any
+    /// stuck worker.
+    pub async fn during_up_to<F: Future>(
+        &self,
+        worker: &'static str,
+        limit: Duration,
+        work: F,
+    ) -> F::Output {
+        self.beating(worker, limit, WORKER_STALL / 4, work).await
+    }
+
+    async fn beating<F: Future>(
+        &self,
+        worker: &'static str,
+        limit: Duration,
+        heartbeat: Duration,
+        work: F,
+    ) -> F::Output {
+        let started = Instant::now();
+        tokio::pin!(work);
+
+        loop {
+            if started.elapsed() >= limit {
+                return work.await;
+            }
+            tokio::select! {
+                done = &mut work => {
+                    self.tick(worker);
+                    return done;
+                }
+                _ = tokio::time::sleep(heartbeat) => self.tick(worker),
+            }
+        }
+    }
+
     pub fn worker_health(&self) -> BTreeMap<&'static str, WorkerHealth> {
         self.ticks
             .lock()
@@ -105,9 +142,12 @@ impl Supervisor {
         }
 
         for (name, health) in self.worker_health() {
-            if let WorkerHealth::Stalled(_) = health {
+            if let WorkerHealth::Stalled(since) = health {
                 if self.record_worker_restart() > 5 {
-                    return Verdict::RestartProcess(format!("worker {name} keeps stalling"));
+                    return Verdict::RestartProcess(format!(
+                        "worker {name} keeps stalling (nothing from it for {}s)",
+                        since.as_secs()
+                    ));
                 }
                 return Verdict::RestartWorker(name);
             }
@@ -231,6 +271,38 @@ mod tests {
             supervisor.worker_health().get("updates"),
             Some(&WorkerHealth::Ok)
         );
+    }
+
+    #[tokio::test]
+    async fn a_step_with_a_limit_ticks_only_until_then() {
+        let supervisor = Supervisor::new();
+        let beat = Duration::from_millis(5);
+        let work = || async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            "done"
+        };
+
+        supervisor.tick("updates");
+        let before = supervisor.ticks.lock().unwrap()["updates"];
+        let (result, during) = tokio::join!(
+            supervisor.beating("updates", Duration::from_secs(5), beat, work()),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                supervisor.ticks.lock().unwrap()["updates"]
+            }
+        );
+        assert_eq!(result, "done");
+        assert!(during > before, "it ticks while the work goes on");
+
+        let (result, late) = tokio::join!(
+            supervisor.beating("discovery", Duration::ZERO, beat, work()),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                supervisor.ticks.lock().unwrap().contains_key("discovery")
+            }
+        );
+        assert_eq!(result, "done", "work past the limit still finishes");
+        assert!(!late, "past the limit the watchdog can see it");
     }
 
     #[test]

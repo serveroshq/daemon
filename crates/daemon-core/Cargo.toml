@@ -9,6 +9,7 @@ description = "Paths, configuration, build info, redaction and error reports sha
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 regex.workspace = true
 sha2.workspace = true

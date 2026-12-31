@@ -124,12 +124,18 @@ jobs:
               > "manifest-$arch.json"
           done
           rm -f ../release.key
+      - name: Write the notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: .github/scripts/release-notes.sh > notes.md
       - name: Publish
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          body_path: notes.md
       # The panel serves the binaries daemons download, and refuses to
       # register a release until its binary is there.
       - name: Upload to the panel and register

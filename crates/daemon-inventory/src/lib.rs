@@ -1,4 +1,5 @@
 pub mod access_logs;
+pub mod background;
 pub mod caddy;
 pub mod classify;
 pub mod cron;

@@ -39,6 +39,10 @@ pub async fn run(app: Arc<App>, mut outbound: mpsc::Receiver<Outbound>) {
                     s.reconnect_attempt = backoff.attempt();
                 }
                 warn!(error = %e, retry_in = ?delay, "control channel down");
+                if app.on_trial.is_some() {
+                    app.guard
+                        .trouble(&format!("no connection to the panel: {e}"));
+                }
                 let sleep = tokio::time::sleep(delay);
                 tokio::pin!(sleep);
                 loop {
