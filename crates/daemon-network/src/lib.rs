@@ -408,10 +408,17 @@ async fn ensure_wireguard_tools<E: Exec>(
             INSTALL,
         )
         .await
+    } else if exec.has(&["/usr/bin/pacman"]) {
+        exec.run(
+            "pacman",
+            &args(&["-S", "--noconfirm", "--needed", "wireguard-tools"]),
+            INSTALL,
+        )
+        .await
     } else {
         return Err(Failure::new(
             "install",
-            "wg isn't installed and there's no supported package manager (apt, dnf, yum) to install it",
+            "wg isn't installed and there's no supported package manager (apt, dnf, yum, pacman) to install it",
         )
         .with_next_step("Install wireguard-tools on the machine, then retry."));
     };
@@ -1303,6 +1310,13 @@ mod tests {
         let fake = Scripted::with_tools(&["/usr/bin/dnf"]);
         assert!(ensure_wireguard_tools(&fake, None).await.is_err());
         assert_eq!(fake.take(), vec!["dnf -y -q install wireguard-tools"]);
+
+        let fake = Scripted::with_tools(&["/usr/bin/pacman"]);
+        assert!(ensure_wireguard_tools(&fake, None).await.is_err());
+        assert_eq!(
+            fake.take(),
+            vec!["pacman -S --noconfirm --needed wireguard-tools"]
+        );
 
         let fake = Scripted::with_tools(&[]);
         let failure = ensure_wireguard_tools(&fake, None).await.unwrap_err();

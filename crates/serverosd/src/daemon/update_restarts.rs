@@ -184,6 +184,30 @@ async fn owners(
         return Some(owners);
     }
 
+    if manager == "pacman" {
+        // pacman -Qo takes one path at a time and prints "path is owned by
+        // name version"; a path no package owns exits 1.
+        let mut owners = HashMap::new();
+        for path in paths {
+            let found = capture_child(
+                "pacman",
+                &["-Qo", "--color=never", "--", path],
+                &[],
+                Duration::from_secs(30),
+                cancel,
+                10,
+            )
+            .await;
+            if found.code() != Some(0) {
+                continue;
+            }
+            if let Some(names) = parse_pacman_owner(found.stdout()) {
+                owners.insert(path.clone(), names);
+            }
+        }
+        return Some(owners);
+    }
+
     // rpm -qf prints one line per owner and nothing that says which path it
     // was for, so one path at a time. There are only a few dozen.
     let mut owners = HashMap::new();
@@ -337,6 +361,19 @@ fn parse_show(lines: &[String]) -> Vec<Service> {
     out
 }
 
+/// `pacman -Qo`: "/usr/bin/7z is owned by 7zip 26.06-1.1". The path can
+/// hold spaces, so it's cut at " is owned by " rather than split.
+fn parse_pacman_owner(lines: &[String]) -> Option<BTreeSet<String>> {
+    let line = lines.first()?;
+    let (_, rest) = line.split_once(" is owned by ")?;
+    let mut words = rest.split_whitespace();
+    let name = words.next()?;
+    if name.is_empty() || words.next().is_none() {
+        return None;
+    }
+    Some(BTreeSet::from([name.to_string()]))
+}
+
 /// `dpkg-query -S`: "pkg1, pkg2:amd64: /path". Diversions and paths no
 /// package owns are left out.
 fn parse_dpkg_search(lines: &[String]) -> Vec<(String, Vec<String>)> {
@@ -424,6 +461,26 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn pacman_owner_reads_the_package_name() {
+        assert_eq!(
+            parse_pacman_owner(&lines("/usr/bin/7z is owned by 7zip 26.06-1.1")),
+            Some(BTreeSet::from(["7zip".to_string()]))
+        );
+        assert_eq!(
+            parse_pacman_owner(&lines(
+                "/usr/lib/systemd/system/nginx.service is owned by nginx 1.26.2-1"
+            )),
+            Some(BTreeSet::from(["nginx".to_string()]))
+        );
+        assert_eq!(parse_pacman_owner(&lines("")), None);
+        assert_eq!(
+            parse_pacman_owner(&lines("error: No package owns /usr/bin/nope")),
+            None
+        );
+        assert_eq!(parse_pacman_owner(&lines("/x is owned by onlyname")), None);
     }
 
     #[test]

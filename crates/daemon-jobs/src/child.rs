@@ -33,6 +33,18 @@ impl ChildOutcome {
 
 const TAIL_LINES: usize = 40;
 
+/// How a child is asked to stop when its job is cancelled or times out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StopSignal {
+    /// SIGTERM, then SIGKILL after a grace period. What most programs
+    /// expect.
+    #[default]
+    Term,
+    /// SIGINT first, then SIGTERM, then SIGKILL. Pacman exits on SIGTERM
+    /// without removing its database lock, but removes it on SIGINT.
+    Interrupt,
+}
+
 /// Names the dynamic loader, libc and shells read from a process's own
 /// environment: a value under one of these changes what code the process
 /// loads or which files it reads. No child the daemon starts as root is
@@ -144,8 +156,36 @@ pub async fn run_child(
     progress: &Progress,
     run_as: Option<(u32, u32)>,
 ) -> ChildOutcome {
+    run_child_stopping(
+        program,
+        args,
+        cwd,
+        env,
+        timeout,
+        cancel,
+        progress,
+        run_as,
+        StopSignal::Term,
+    )
+    .await
+}
+
+/// [`run_child`], with [`StopSignal`] choosing how the child is asked to
+/// stop when the job is cancelled or times out.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_child_stopping(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+    run_as: Option<(u32, u32)>,
+    stop: StopSignal,
+) -> ChildOutcome {
     run_child_with(
-        program, args, cwd, env, timeout, cancel, progress, run_as, None, None,
+        program, args, cwd, env, timeout, cancel, progress, run_as, None, None, stop,
     )
     .await
 }
@@ -179,6 +219,7 @@ pub async fn run_child_fed(
         run_as,
         Some(input),
         None,
+        StopSignal::Term,
     )
     .await
 }
@@ -213,6 +254,7 @@ pub async fn run_child_into(
         run_as,
         None,
         Some(out),
+        StopSignal::Term,
     )
     .await
 }
@@ -229,6 +271,7 @@ async fn run_child_with(
     run_as: Option<(u32, u32)>,
     input: Option<ChildInput>,
     output: Option<std::fs::File>,
+    stop: StopSignal,
 ) -> ChildOutcome {
     let mut command = Command::new(program);
     command
@@ -339,13 +382,13 @@ async fn run_child_with(
                 }
             }
             _ = &mut deadline => {
-                kill_group(&mut child).await;
+                stop_group(&mut child, stop).await;
                 ended = Some(|tail| ChildOutcome::TimedOut { tail });
                 break;
             }
             changed = cancel.changed() => {
                 if changed.is_ok() && *cancel.borrow() {
-                    kill_group(&mut child).await;
+                    stop_group(&mut child, stop).await;
                     ended = Some(|tail| ChildOutcome::Cancelled { tail });
                     break;
                 }
@@ -444,7 +487,17 @@ pub async fn capture_child(
     cancel: &mut watch::Receiver<bool>,
     max_lines: usize,
 ) -> Captured {
-    capture_child_as(program, args, env, timeout, cancel, max_lines, None).await
+    capture_child_stopping(
+        program,
+        args,
+        env,
+        timeout,
+        cancel,
+        max_lines,
+        None,
+        StopSignal::Term,
+    )
+    .await
 }
 
 /// [`capture_child`] as another user (`uid`, `gid`), like `run_child`'s
@@ -457,6 +510,32 @@ pub async fn capture_child_as(
     cancel: &mut watch::Receiver<bool>,
     max_lines: usize,
     run_as: Option<(u32, u32)>,
+) -> Captured {
+    capture_child_stopping(
+        program,
+        args,
+        env,
+        timeout,
+        cancel,
+        max_lines,
+        run_as,
+        StopSignal::Term,
+    )
+    .await
+}
+
+/// [`capture_child`], with [`StopSignal`] choosing how the child is asked
+/// to stop when the job is cancelled or times out.
+#[allow(clippy::too_many_arguments)]
+pub async fn capture_child_stopping(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    max_lines: usize,
+    run_as: Option<(u32, u32)>,
+    stop: StopSignal,
 ) -> Captured {
     let mut command = Command::new(program);
     command
@@ -542,11 +621,11 @@ pub async fn capture_child_as(
         match next {
             Next::Exited(status) => break status,
             Next::TimedOut => {
-                kill_group(&mut child).await;
+                stop_group(&mut child, stop).await;
                 return Captured::TimedOut;
             }
             Next::Cancelled => {
-                kill_group(&mut child).await;
+                stop_group(&mut child, stop).await;
                 return Captured::Cancelled;
             }
             Next::Continue => {}
@@ -578,27 +657,87 @@ pub async fn capture_child_as(
     }
 }
 
-async fn kill_group(child: &mut tokio::process::Child) {
+const SIGINT: i32 = 2;
+
+async fn stop_group(child: &mut tokio::process::Child, stop: StopSignal) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        unsafe {
-            libc_kill(-(pid as i32), 15);
+        let group = -(pid as i32);
+        // The parent and its group are asked to stop first. Once the parent
+        // has gone, something it started may still be running (a shell
+        // waits for nothing, a child that ignores SIGTERM keeps going), so
+        // keep waiting while anything is left in the group, then kill it.
+        if stop == StopSignal::Interrupt {
+            unsafe {
+                libc_kill(group, SIGINT);
+            }
+            // The signal can name the group even after the parent has been
+            // reaped, as long as something is left in it: once the parent
+            // has gone, nobody else is going to stop the rest.
+            if wait_for_group(child, group, Duration::from_secs(5)).await {
+                return;
+            }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
         unsafe {
-            libc_kill(-(pid as i32), 9);
+            libc_kill(group, 15);
+        }
+        if wait_for_group(child, group, Duration::from_secs(5)).await {
+            return;
+        }
+        unsafe {
+            libc_kill(group, 9);
         }
     }
+    #[cfg(not(unix))]
+    let _ = stop;
 
     let _ = child.kill().await;
 }
 
+/// Waits up to `grace` for the parent to exit and for every process left in
+/// its group to be gone. The parent is reaped as it exits; the group may
+/// still hold children of it, which `child.wait` never sees.
 #[cfg(unix)]
-unsafe fn libc_kill(pid: i32, signal: i32) {
+async fn wait_for_group(child: &mut tokio::process::Child, group: i32, grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    let mut exited = false;
+    loop {
+        if !exited {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => exited = true,
+                Ok(None) => {}
+            }
+        }
+        if exited && !group_alive(group) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether any process is left in `group` (a negative pid), as `kill(-pgid, 0)`.
+/// A group that still holds a zombie answers until it is reaped, so this
+/// keeps saying "alive" until the group has no process at all.
+#[cfg(unix)]
+fn group_alive(group: i32) -> bool {
+    let rc = unsafe { libc_kill(group, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM: the group holds a process this user can't signal, not ours to
+    // stop; treat it as alive so the caller doesn't pretend the group is gone.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(unix)]
+unsafe fn libc_kill(pid: i32, signal: i32) -> i32 {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    kill(pid, signal);
+    kill(pid, signal)
 }
 
 #[cfg(test)]
@@ -897,6 +1036,261 @@ mod tests {
         )
         .await;
         assert_eq!(cancelled, Captured::Cancelled);
+    }
+
+    /// A script that traps both SIGINT and SIGTERM, reporting which one
+    /// stopped it. Not `sleep` in the loop: `sleep` in a foreground list
+    /// makes the shell wait for it, and dash defers the trap until it's done.
+    fn trapped_script(error: bool) -> String {
+        let signal = if error { " >&2" } else { "" };
+        format!(
+            "trap 'echo got-int{signal}; exit 0' INT; \
+             trap 'echo got-term{signal}; exit 1' TERM; \
+             printf 'ready\\n'{signal}; \
+             while :; do :; done"
+        )
+    }
+
+    #[tokio::test]
+    async fn interrupt_asks_a_cancelled_pacman_like_process_with_sigint_first() {
+        let (progress, _rx) = progress();
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let script = trapped_script(false);
+        let child = tokio::spawn(async move {
+            let outcome = run_child_stopping(
+                "sh",
+                &["-c", &script],
+                None,
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                &progress,
+                None,
+                StopSignal::Interrupt,
+            )
+            .await;
+            (outcome, cancel)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_tx.send(true).unwrap();
+        let (outcome, _cancel) = tokio::time::timeout(Duration::from_secs(5), child)
+            .await
+            .expect("stopped promptly on SIGINT, without waiting for SIGTERM")
+            .unwrap();
+
+        let ChildOutcome::Cancelled { tail } = outcome else {
+            panic!("not cancelled: {outcome:?}");
+        };
+        assert!(tail.iter().any(|l| l == "got-int"), "{tail:?}");
+        assert!(!tail.iter().any(|l| l == "got-term"), "{tail:?}");
+    }
+
+    #[tokio::test]
+    async fn term_doesnt_send_sigint_to_an_ordinary_job() {
+        let (progress, _rx) = progress();
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let script = trapped_script(false);
+        let child = tokio::spawn(async move {
+            let outcome = run_child(
+                "sh",
+                &["-c", &script],
+                None,
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                &progress,
+                None,
+            )
+            .await;
+            (outcome, cancel)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_tx.send(true).unwrap();
+        let (outcome, _cancel) = tokio::time::timeout(Duration::from_secs(5), child)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ChildOutcome::Cancelled { tail } = outcome else {
+            panic!("not cancelled: {outcome:?}");
+        };
+        assert!(tail.iter().any(|l| l == "got-term"), "{tail:?}");
+        assert!(!tail.iter().any(|l| l == "got-int"), "{tail:?}");
+    }
+
+    #[tokio::test]
+    async fn interrupt_asks_a_captured_listing_for_sigint_first() {
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let child = tokio::spawn(async move {
+            let script = trapped_script(true);
+            let captured = capture_child_stopping(
+                "sh",
+                &["-c", &script],
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                10,
+                None,
+                StopSignal::Interrupt,
+            )
+            .await;
+            (captured, cancel)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_tx.send(true).unwrap();
+        let (captured, _cancel) = tokio::time::timeout(Duration::from_secs(5), child)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(captured, Captured::Cancelled);
+
+        // And a timeout asks the same way.
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let script = trapped_script(true);
+        let captured = capture_child_stopping(
+            "sh",
+            &["-c", &script],
+            &[],
+            Duration::from_millis(300),
+            &mut cancel,
+            10,
+            None,
+            StopSignal::Interrupt,
+        )
+        .await;
+        assert_eq!(captured, Captured::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn interrupt_still_escalates_past_a_process_that_ignores_sigint() {
+        let (progress, _rx) = progress();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let outcome = run_child_stopping(
+            "sh",
+            &["-c", "trap '' INT TERM; while :; do :; done"],
+            None,
+            &[],
+            Duration::from_millis(300),
+            &mut cancel,
+            &progress,
+            None,
+            StopSignal::Interrupt,
+        )
+        .await;
+        assert!(matches!(outcome, ChildOutcome::TimedOut { .. }));
+        // SIGINT waited 5s, SIGTERM waited 5s, then SIGKILL.
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// A pid is not running: `kill(pid, 0)` says there is no such process.
+    /// (A zombie still answers, so callers wait for it to be gone.)
+    fn gone(pid: i32) -> bool {
+        let rc = unsafe { libc_kill(pid, 0) };
+        rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3)
+    }
+
+    #[tokio::test]
+    async fn cancelled_child_that_ignores_sigterm_does_not_leave_the_group_running() {
+        let (progress, _rx) = progress();
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        // The parent starts a process that ignores SIGTERM and then exits
+        // straight away. The process it left behind must still be killed: it
+        // is in the group the daemon started.
+        let script = format!(
+            "sh -c 'trap \"\" TERM; echo $$ > {}; while :; do sleep 1; done' &",
+            pidfile.display()
+        );
+        let child = tokio::spawn(async move {
+            let outcome = run_child(
+                "sh",
+                &["-c", &script],
+                None,
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                &progress,
+                None,
+            )
+            .await;
+            (outcome, cancel)
+        });
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(parsed) = text.trim().parse::<i32>() {
+                    pid = Some(parsed);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pid = pid.expect("the script wrote its pid");
+        assert!(
+            !gone(pid),
+            "the trapped process is running before the cancel"
+        );
+
+        cancel_tx.send(true).unwrap();
+        // The cancel itself waits until the group is empty or five seconds
+        // have passed and the group has been SIGKILLed.
+        let (outcome, _cancel) = tokio::time::timeout(Duration::from_secs(15), child)
+            .await
+            .expect("the cancel finished")
+            .unwrap();
+        assert!(
+            matches!(outcome, ChildOutcome::Cancelled { .. }),
+            "{outcome:?}"
+        );
+
+        // The process was the daemon's own child's child (reparented when
+        // its parent exited), so it is gone already, or about to be once
+        // the kernel reaps it.
+        let mut killed = false;
+        for _ in 0..100 {
+            if gone(pid) {
+                killed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            killed,
+            "the process that ignores SIGTERM outlived the cancel (pid {pid})"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_that_stops_normally_finishes_promptly() {
+        let (progress, _rx) = progress();
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let child = tokio::spawn(async move {
+            let outcome = run_child(
+                "sh",
+                &["-c", "sleep 30"],
+                None,
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                &progress,
+                None,
+            )
+            .await;
+            (outcome, cancel)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_tx.send(true).unwrap();
+        let (outcome, _cancel) = child.await.unwrap();
+        assert!(matches!(outcome, ChildOutcome::Cancelled { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "an ordinary cancel waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

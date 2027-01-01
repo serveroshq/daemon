@@ -594,8 +594,10 @@ elif command -v yum >/dev/null 2>&1; then
   yum install -y git-lfs
 elif command -v apk >/dev/null 2>&1; then
   apk add --no-cache git-lfs
+elif command -v pacman >/dev/null 2>&1; then
+  pacman -S --noconfirm --needed git-lfs
 else
-  echo "installing git-lfs needs apt, dnf, yum or apk" >&2
+  echo "installing git-lfs needs apt, dnf, yum, apk or pacman" >&2
   exit 3
 fi
 "#;
@@ -977,6 +979,16 @@ mod tests {
         .unwrap();
         assert!(!uses_lfs(other.path()));
         assert!(!attributes_use_lfs("# *.bin filter=lfs\n"));
+    }
+
+    #[test]
+    fn lfs_installs_with_the_machines_package_manager_and_no_sync() {
+        assert!(
+            LFS_INSTALL_SCRIPT.contains("apt-get -o DPkg::Lock::Timeout=300 install -y -q git-lfs")
+        );
+        assert!(LFS_INSTALL_SCRIPT.contains("pacman -S --noconfirm --needed git-lfs"));
+        assert!(!LFS_INSTALL_SCRIPT.contains("pacman -Sy"));
+        assert!(LFS_INSTALL_SCRIPT.contains("apk add --no-cache git-lfs"));
     }
 
     #[test]

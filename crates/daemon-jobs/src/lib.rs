@@ -3,8 +3,9 @@ pub mod progress;
 pub mod runner;
 
 pub use child::{
-    capture_child, capture_child_as, loader_reads, root_reads, run_child, run_child_fed,
-    run_child_into, Captured, ChildInput, ChildOutcome,
+    capture_child, capture_child_as, capture_child_stopping, loader_reads, root_reads, run_child,
+    run_child_fed, run_child_into, run_child_stopping, Captured, ChildInput, ChildOutcome,
+    StopSignal,
 };
 pub use progress::Progress;
 pub use runner::{deadline, Handler, HandlerFuture, JobContext, Runner};
